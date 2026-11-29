@@ -372,7 +372,10 @@ jobs:
     needs: [ validation_reuse ]
     # A skipped or failed resolver means there is no verified receipt. Continue
     # with the longstanding full lint path; only an explicit true may skip it.
-    if: ${{ !cancelled() && needs.validation_reuse.outputs.reuse_valid != 'true' }}
+    # A retained resolver result is honoured only while the CURRENT runner
+    # selection is still the default, so a selector change across a partial
+    # retry always validates in full.
+    if: ${{ !cancelled() && !(needs.validation_reuse.outputs.reuse_valid == 'true' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"') }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     # The runner selection, OS and architecture this job actually ran on. Job
     # outputs of successful jobs survive "re-run failed jobs", so the receipt
@@ -1442,7 +1445,7 @@ jobs:
         run: npm install -g firebase-tools
         # run: curl -sL firebase.tools | bash
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && (!inputs.code_coverage || github.ref != 'refs/heads/main') && inputs.min_test_coverage_percent == '' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && (!inputs.code_coverage || github.ref != 'refs/heads/main') && inputs.min_test_coverage_percent == '' }}
         run: go test ./...
         name: Run tests without coverage
         shell: bash
@@ -1450,7 +1453,7 @@ jobs:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/${{ inputs.GOOGLE_APPLICATION_CREDENTIALS }}
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.additional_go_test_path }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.additional_go_test_path }}
         run: go test ${{ inputs.additional_go_test_path }}
         name: Run additional go test
         shell: bash
@@ -1458,7 +1461,7 @@ jobs:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/${{ inputs.GOOGLE_APPLICATION_CREDENTIALS }}
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && ((inputs.code_coverage && github.ref == 'refs/heads/main') || inputs.min_test_coverage_percent != '') }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && ((inputs.code_coverage && github.ref == 'refs/heads/main') || inputs.min_test_coverage_percent != '') }}
         name: Run tests with coverage
         run: |
           if [[ -n "$COVERAGE_COMMAND" ]]; then
@@ -1472,7 +1475,7 @@ jobs:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/${{ inputs.GOOGLE_APPLICATION_CREDENTIALS }}
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.code_coverage && github.ref == 'refs/heads/main' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.code_coverage && github.ref == 'refs/heads/main' }}
         name: Upload coverage to Coveralls
         uses: shogo82148/actions-goveralls@v1
         continue-on-error: true
@@ -1482,7 +1485,7 @@ jobs:
           github-token: ${{ secrets.GH_TOKEN }}
           path-to-profile: profile.cov
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.min_test_coverage_percent != '' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.min_test_coverage_percent != '' }}
         name: Check test coverage
         shell: bash
         run: |
@@ -1498,7 +1501,7 @@ jobs:
             awk 'NR>1 && NF>=3 { b=$1; if (!(b in order)) { order[b]=++n; blocks[n]=b }; stmts[b]=$(NF-1)+0; hits[b]+=($NF+0) } END { for (i=1; i<=n; i++) { b=blocks[i]; if (stmts[b]>0 && hits[b]==0) { print b, stmts[b], 0; bad=1 } } if (bad) { print "100% coverage requires zero uncovered statements"; exit 1 } }' profile.cov
           fi
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.min_test_coverage_percent != '' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.min_test_coverage_percent != '' }}
         run: go tool cover -func=profile.cov | tail -n 1
 
       # Upload only a build that compiled and whose tests (including any
@@ -1626,7 +1629,7 @@ jobs:
       ${{ !cancelled() && !inputs.disable-version-bumping && github.ref == 'refs/heads/main' &&
           needs.go_test_build.result == 'success' &&
           (needs.go_lint.result == 'success' ||
-           (needs.go_lint.result == 'skipped' && needs.validation_reuse.outputs.reuse_valid == 'true')) }}
+           (needs.go_lint.result == 'skipped' && needs.validation_reuse.outputs.reuse_valid == 'true' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"')) }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     needs: [ validation_reuse, go_test_build, go_lint ]
     permissions:

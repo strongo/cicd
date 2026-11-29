@@ -45,7 +45,7 @@ func TestGoCIWorkflowExactTreeReuseIsOptInAndFailClosed(t *testing.T) {
 	}
 
 	lint := workflowJob(t, workflow, "go_lint", "go_test_build")
-	if !strings.Contains(lint, "needs: [ validation_reuse ]") || !strings.Contains(lint, "if: ${{ !cancelled() && needs.validation_reuse.outputs.reuse_valid != 'true' }}") {
+	if !strings.Contains(lint, "needs: [ validation_reuse ]") || !strings.Contains(lint, "if: ${{ !cancelled() && !(needs.validation_reuse.outputs.reuse_valid == 'true' && "+defaultRunnerExpression+") }}") {
 		t.Fatal("lint must run unless the preflight explicitly verifies reuse")
 	}
 	if strings.Contains(lint, "needs.validation_reuse.result == 'success'") {
@@ -55,7 +55,7 @@ func TestGoCIWorkflowExactTreeReuseIsOptInAndFailClosed(t *testing.T) {
 	if !strings.Contains(build, "if: ${{ !cancelled() }}") {
 		t.Fatal("build job must still run after exact-tree validation reuse")
 	}
-	if strings.Count(build, "needs.validation_reuse.outputs.reuse_valid != 'true'") != 6 {
+	if strings.Count(build, "!(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '\"ubuntu-latest\"')") != 6 {
 		t.Fatal("every test and coverage step must be guarded by the verified reuse output")
 	}
 	buildStep := workflowStep(t, build, "Build", "Set up Java JRE 24")
@@ -186,6 +186,35 @@ func TestGoCIWorkflowDisablesReceiptReuseOnNonDefaultRunners(t *testing.T) {
 		if !strings.Contains(job, defaultRunnerExpression) {
 			t.Errorf("%s must run only for the default runner selection", name)
 		}
+	}
+}
+
+// A resolver result retained across "re-run failed jobs" was computed under the
+// selector in force then. Every consumer of it must also require the CURRENT
+// selector to be the default, or a rerun after the variable changed would skip
+// tests and coverage on a self-hosted runner. The scheduling guard alone cannot
+// invalidate a resolver that already succeeded.
+func TestGoCIWorkflowEveryReuseConsumerRequiresTheCurrentDefaultRunner(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	const stepGuard = "env.CI_POLICY_RUNS_ON == '\"ubuntu-latest\"'"
+	consumers := 0
+	for number, line := range strings.Split(workflow, "\n") {
+		if !strings.Contains(line, "validation_reuse.outputs.reuse_valid") {
+			continue
+		}
+		consumers++
+		if !strings.Contains(line, stepGuard) && !strings.Contains(line, defaultRunnerExpression) {
+			t.Errorf("workflow.yml:%d consumes the resolver result without requiring the current default runner: %s", number+1, strings.TrimSpace(line))
+		}
+		// The guard must sit inside the same conjunction as the result, so a
+		// retained 'true' can only ever mean "reuse" while the runner is default.
+		if strings.Contains(line, "reuse_valid != 'true'") {
+			t.Errorf("workflow.yml:%d negates the bare resolver result", number+1)
+		}
+	}
+	// Lint, the build/test steps that skip tests and coverage, and release gating.
+	if consumers < 8 {
+		t.Fatalf("expected at least 8 consumers of the resolver result, found %d", consumers)
 	}
 }
 
