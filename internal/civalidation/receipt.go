@@ -1,6 +1,7 @@
 package civalidation
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -57,6 +58,7 @@ type Policy struct {
 	ExactTreeValidationReuse                bool   `json:"exact_tree_validation_reuse"`
 	ValidateOnMain                          bool   `json:"validate_on_main"`
 	ValidationReceiptRetentionDays          string `json:"validation_receipt_retention_days"`
+	RunsOn                                  string `json:"runs_on"`
 }
 
 type Receipt struct {
@@ -184,6 +186,11 @@ func PolicyFromEnvironment() (Policy, error) {
 		return Policy{}, err
 	}
 
+	runsOn, err := normalizeRunsOn(os.Getenv("CI_POLICY_RUNS_ON"))
+	if err != nil {
+		return Policy{}, err
+	}
+
 	return Policy{
 		Schema:                                  ReceiptSchema,
 		CodeCoverage:                            codeCoverage,
@@ -224,7 +231,29 @@ func PolicyFromEnvironment() (Policy, error) {
 		ExactTreeValidationReuse:                reuse,
 		ValidateOnMain:                          validateOnMain,
 		ValidationReceiptRetentionDays:          receiptRetention,
+		RunsOn:                                  runsOn,
 	}, nil
+}
+
+// defaultRunsOn is the runner selection when no private-repository override
+// is in force. It is the compact JSON the workflow's runs-on expression falls
+// back to.
+const defaultRunsOn = `"ubuntu-latest"`
+
+// normalizeRunsOn returns the compact JSON of the runner selection the jobs
+// actually used, after the workflow's private-repository check. An unset value
+// is the GitHub-hosted default; invalid JSON is an error, exactly as the
+// workflow's own runs-on expression fails on it.
+func normalizeRunsOn(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return defaultRunsOn, nil
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, []byte(raw)); err != nil {
+		return "", fmt.Errorf("CI_POLICY_RUNS_ON must be JSON: %w", err)
+	}
+	return compact.String(), nil
 }
 
 func PolicyDigest(policy Policy) (string, error) {

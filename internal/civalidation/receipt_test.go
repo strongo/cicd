@@ -207,6 +207,11 @@ func addSecondReceiptCandidate(f *resolveFixtureData) {
 
 func resolveFixture(t *testing.T, fixture *resolveFixtureData) (Decision, error) {
 	t.Helper()
+	return resolveFixtureWithPolicy(t, fixture, testPolicyDigest)
+}
+
+func resolveFixtureWithPolicy(t *testing.T, fixture *resolveFixtureData, policyDigest string) (Decision, error) {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
 		response.Header().Set("Content-Type", "application/json")
 		path := request.URL.Path
@@ -246,7 +251,7 @@ func resolveFixture(t *testing.T, fixture *resolveFixtureData) (Decision, error)
 		}
 	}))
 	defer server.Close()
-	return Resolve(context.Background(), server.Client(), ResolveConfig{APIURL: server.URL, Token: "token", Repository: testRepository, LandedSHA: testLandedSHA, LandedTree: testLandedTree, TargetBranch: "main", CurrentRunID: 456, WorkflowRevision: testWorkflowSHA, PolicyDigest: testPolicyDigest, ExactTreeReuse: fixture.exactTreeReuse, SkipValidationOnMain: fixture.skipValidationOnMain, WaitFor: fixture.waitFor})
+	return Resolve(context.Background(), server.Client(), ResolveConfig{APIURL: server.URL, Token: "token", Repository: testRepository, LandedSHA: testLandedSHA, LandedTree: testLandedTree, TargetBranch: "main", CurrentRunID: 456, WorkflowRevision: testWorkflowSHA, PolicyDigest: policyDigest, ExactTreeReuse: fixture.exactTreeReuse, SkipValidationOnMain: fixture.skipValidationOnMain, WaitFor: fixture.waitFor})
 }
 
 func receiptArchive(t *testing.T, receipt Receipt) []byte {
@@ -657,5 +662,74 @@ func TestPolicyDigestBindsImportRules(t *testing.T) {
 			}
 		}
 		seen[key] = d
+	}
+}
+
+func TestPolicyDigestBindsNormalizedRunnerSelection(t *testing.T) {
+	setMinimumPolicyEnvironment(t)
+	digest := func(runsOn string) string {
+		t.Helper()
+		t.Setenv("CI_POLICY_RUNS_ON", runsOn)
+		policy, err := PolicyFromEnvironment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := PolicyDigest(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	hosted := digest(`"ubuntu-latest"`)
+	if unset := digest(""); unset != hosted {
+		t.Fatal("an unset runner selection must equal the GitHub-hosted default")
+	}
+	selfHosted := digest(`["self-hosted", "sneat-vm"]`)
+	if selfHosted == hosted {
+		t.Fatal("a runner change must change the policy digest")
+	}
+	if spaced := digest(`[ "self-hosted","sneat-vm" ]`); spaced != selfHosted {
+		t.Fatal("equivalent runner JSON must normalize to one digest")
+	}
+}
+
+func TestRunnerChangeForcesRevalidation(t *testing.T) {
+	setMinimumPolicyEnvironment(t)
+	t.Setenv("CI_POLICY_RUNS_ON", `"ubuntu-latest"`)
+	validated, err := PolicyFromEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	validatedDigest, err := PolicyDigest(validated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("CI_POLICY_RUNS_ON", `["self-hosted","linux","arm64"]`)
+	current, err := PolicyFromEnvironment()
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentDigest, err := PolicyDigest(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	fixture := newResolveFixture(t)
+	fixture.receipt.Policy.Digest = validatedDigest
+	fixture.rebuildArchive(t)
+	decision, err := resolveFixtureWithPolicy(t, fixture, currentDigest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Reuse {
+		t.Fatalf("a receipt validated on another runner was reused: %+v", decision)
+	}
+}
+
+func TestPolicyRejectsInvalidRunnerSelection(t *testing.T) {
+	setMinimumPolicyEnvironment(t)
+	t.Setenv("CI_POLICY_RUNS_ON", `[self-hosted`)
+	if _, err := PolicyFromEnvironment(); err == nil {
+		t.Fatal("invalid runner JSON must be rejected")
 	}
 }

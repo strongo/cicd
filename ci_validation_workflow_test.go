@@ -141,6 +141,48 @@ func TestGoCIWorkflowPolicyDigestCoversEveryWorkflowCallInput(t *testing.T) {
 	}
 }
 
+// The runner selection is a repository variable, not a workflow input, so the
+// input-coverage test above cannot see it. It must be honoured only for private
+// callers (a self-hosted runner must never run public pull-request code) and
+// the resolved value must bind into the receipt policy digest.
+func TestGoCIWorkflowRunnerSelectionIsPrivateOnlyAndBoundIntoPolicy(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	const expression = "${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '\"ubuntu-latest\"') }}"
+	if strings.Contains(workflow, "vars.CI_RUNS_ON ||") {
+		t.Fatal("CI_RUNS_ON must never be honoured without the private-repository check")
+	}
+	var runsOn int
+	for _, line := range strings.Split(workflow, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") || !strings.HasPrefix(trimmed, "runs-on:") {
+			continue
+		}
+		runsOn++
+		if trimmed != "runs-on: "+expression {
+			t.Errorf("job uses an unguarded runner selection: %s", trimmed)
+		}
+	}
+	if runsOn == 0 {
+		t.Fatal("no runs-on lines found")
+	}
+	policy := "CI_POLICY_RUNS_ON: ${{ (github.event.repository.private && vars.CI_RUNS_ON) || '\"ubuntu-latest\"' }}"
+	policyStart := strings.Index(workflow, "\nenv:\n  CI_POLICY_")
+	jobsStart := strings.Index(workflow, "\njobs:\n")
+	if policyStart == -1 || jobsStart == -1 || !strings.Contains(workflow[policyStart:jobsStart], policy) {
+		t.Fatal("the resolved runner selection must bind into the normalized policy digest")
+	}
+}
+
+func TestPublicCIWorkflowStaysGitHubHosted(t *testing.T) {
+	ci, err := os.ReadFile(filepath.Join(".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ci), "CI_RUNS_ON") {
+		t.Fatal("this public repository's own CI must never run on a self-hosted runner")
+	}
+}
+
 func TestGoCIWorkflowMintsRepositoryScopedGitHubAppTokenPerJob(t *testing.T) {
 	workflow := readGoCIWorkflow(t)
 	for _, jobName := range []string{"go_lint", "go_test_build"} {
