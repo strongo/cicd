@@ -334,6 +334,9 @@ func receiptFromArchive(archive []byte) (Receipt, error) {
 		_ = file.Close()
 		return Receipt{}, fmt.Errorf("decode receipt: %w", err)
 	}
+	// A DEFLATE entry can hold a complete JSON object followed by a corrupt
+	// block: the decoder succeeds on the object while the decompressor keeps the
+	// error and reports it only on Close, so Close decides acceptance.
 	if err := file.Close(); err != nil {
 		return Receipt{}, fmt.Errorf("close receipt: %w", err)
 	}

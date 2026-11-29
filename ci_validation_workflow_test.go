@@ -15,7 +15,7 @@ func TestGoCIWorkflowExactTreeReuseIsOptInAndFailClosed(t *testing.T) {
 		"reuse_exact_tree_validation:\n        type: boolean",
 		"or ambiguous receipts fall back to the existing full validation path",
 		"CI_POLICY_EXACT_TREE_VALIDATION_REUSE: ${{ inputs.reuse_exact_tree_validation }}",
-		"if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
+		"if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' && ",
 		"timeout-minutes: 3\n    # The optimization itself is never a new gate",
 		"continue-on-error: true",
 		"repository: ${{ job.workflow_repository }}",
@@ -45,7 +45,7 @@ func TestGoCIWorkflowExactTreeReuseIsOptInAndFailClosed(t *testing.T) {
 	}
 
 	lint := workflowJob(t, workflow, "go_lint", "go_test_build")
-	if !strings.Contains(lint, "needs: [ validation_reuse ]") || !strings.Contains(lint, "if: ${{ !cancelled() && needs.validation_reuse.outputs.reuse_valid != 'true' }}") {
+	if !strings.Contains(lint, "needs: [ validation_reuse ]") || !strings.Contains(lint, "if: ${{ !cancelled() && !(needs.validation_reuse.outputs.reuse_valid == 'true' && "+defaultRunnerExpression+") }}") {
 		t.Fatal("lint must run unless the preflight explicitly verifies reuse")
 	}
 	if strings.Contains(lint, "needs.validation_reuse.result == 'success'") {
@@ -55,7 +55,7 @@ func TestGoCIWorkflowExactTreeReuseIsOptInAndFailClosed(t *testing.T) {
 	if !strings.Contains(build, "if: ${{ !cancelled() }}") {
 		t.Fatal("build job must still run after exact-tree validation reuse")
 	}
-	if strings.Count(build, "needs.validation_reuse.outputs.reuse_valid != 'true'") != 6 {
+	if strings.Count(build, "!(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '\"ubuntu-latest\"')") != 6 {
 		t.Fatal("every test and coverage step must be guarded by the verified reuse output")
 	}
 	buildStep := workflowStep(t, build, "Build", "Set up Java JRE 24")
@@ -138,6 +138,147 @@ func TestGoCIWorkflowPolicyDigestCoversEveryWorkflowCallInput(t *testing.T) {
 		if !strings.Contains(policy, "${{ inputs."+name+" }}") {
 			t.Errorf("workflow input %q is absent from the normalized policy digest", name)
 		}
+	}
+}
+
+// The runner selection is a repository variable, not a workflow input, so the
+// input-coverage test above cannot see it. It must be honoured only for private
+// callers (a self-hosted runner must never run public pull-request code) and
+// the resolved value must bind into the receipt policy digest.
+func TestGoCIWorkflowRunnerSelectionIsPrivateOnlyAndBoundIntoPolicy(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	const expression = "${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '\"ubuntu-latest\"') }}"
+	if strings.Contains(workflow, "vars.CI_RUNS_ON ||") {
+		t.Fatal("CI_RUNS_ON must never be honoured without the private-repository check")
+	}
+	var runsOn int
+	for _, line := range strings.Split(workflow, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") || !strings.HasPrefix(trimmed, "runs-on:") {
+			continue
+		}
+		runsOn++
+		if trimmed != "runs-on: "+expression {
+			t.Errorf("job uses an unguarded runner selection: %s", trimmed)
+		}
+	}
+	if runsOn == 0 {
+		t.Fatal("no runs-on lines found")
+	}
+	policy := "CI_POLICY_RUNS_ON: ${{ (github.event.repository.private && vars.CI_RUNS_ON) || '\"ubuntu-latest\"' }}"
+	policyStart := strings.Index(workflow, "\nenv:\n  CI_POLICY_")
+	jobsStart := strings.Index(workflow, "\njobs:\n")
+	if policyStart == -1 || jobsStart == -1 || !strings.Contains(workflow[policyStart:jobsStart], policy) {
+		t.Fatal("the resolved runner selection must bind into the normalized policy digest")
+	}
+}
+
+const defaultRunnerExpression = "((github.event.repository.private && vars.CI_RUNS_ON) || '\"ubuntu-latest\"') == '\"ubuntu-latest\"'"
+
+// Exact-tree reuse is off for every non-default runner selection: no receipt is
+// accepted by the resolver and none is published, so self-hosted runs always
+// validate in full.
+func TestGoCIWorkflowDisablesReceiptReuseOnNonDefaultRunners(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	resolver := workflowJob(t, workflow, "validation_reuse", "go_lint")
+	publisher := workflowJob(t, workflow, "publish_validation_receipt", "go_bump")
+	for name, job := range map[string]string{"resolver": resolver, "publisher": publisher} {
+		if !strings.Contains(job, defaultRunnerExpression) {
+			t.Errorf("%s must run only for the default runner selection", name)
+		}
+	}
+}
+
+// A resolver result retained across "re-run failed jobs" was computed under the
+// selector in force then. Every consumer of it must also require the CURRENT
+// selector to be the default, or a rerun after the variable changed would skip
+// tests and coverage on a self-hosted runner. The scheduling guard alone cannot
+// invalidate a resolver that already succeeded.
+func TestGoCIWorkflowEveryReuseConsumerRequiresTheCurrentDefaultRunner(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	const stepGuard = "env.CI_POLICY_RUNS_ON == '\"ubuntu-latest\"'"
+	consumers := 0
+	for number, line := range strings.Split(workflow, "\n") {
+		if !strings.Contains(line, "validation_reuse.outputs.reuse_valid") {
+			continue
+		}
+		consumers++
+		if !strings.Contains(line, stepGuard) && !strings.Contains(line, defaultRunnerExpression) {
+			t.Errorf("workflow.yml:%d consumes the resolver result without requiring the current default runner: %s", number+1, strings.TrimSpace(line))
+		}
+		// The guard must sit inside the same conjunction as the result, so a
+		// retained 'true' can only ever mean "reuse" while the runner is default.
+		if strings.Contains(line, "reuse_valid != 'true'") {
+			t.Errorf("workflow.yml:%d negates the bare resolver result", number+1)
+		}
+	}
+	// Lint, the build/test steps that skip tests and coverage, and release gating.
+	if consumers < 8 {
+		t.Fatalf("expected at least 8 consumers of the resolver result, found %d", consumers)
+	}
+}
+
+func TestGoCIValidationJobsRecordTheirPlatformForTheReceiptPublisher(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	const output = "platform: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}"
+	for _, job := range []struct{ name, next string }{{"go_lint", "go_test_build"}, {"go_test_build", "publish_validation_receipt"}} {
+		if !strings.Contains(workflowJob(t, workflow, job.name, job.next), output) {
+			t.Errorf("%s must expose the platform it ran on as a job output", job.name)
+		}
+	}
+	publisher := workflowJob(t, workflow, "publish_validation_receipt", "go_bump")
+	check := workflowStep(t, publisher, "Verify validation ran on this platform", "Checkout validated pull-request source")
+	for _, required := range []string{"needs.go_lint.outputs.platform", "needs.go_test_build.outputs.platform", "runner.os", "runner.arch"} {
+		if !strings.Contains(check, required) {
+			t.Errorf("platform check does not read %s", required)
+		}
+	}
+	// Every step after the check is gated on its verdict.
+	rest := publisher[strings.Index(publisher, "      - name: Checkout validated pull-request source"):]
+	if got, want := strings.Count(rest, "steps.platform.outputs.publish == 'true'"), strings.Count(rest, "      - name: "); got != want {
+		t.Errorf("%d of %d publishing steps are gated on the platform check", got, want)
+	}
+}
+
+// A partial retry: validation ran on one selector, publication failed, the
+// variable changed, and only the publisher re-ran. The recorded platform of the
+// earlier validation no longer equals the publisher's, so no receipt is made.
+func TestReceiptPublisherRefusesPartialRetryOnAnotherPlatform(t *testing.T) {
+	workflow := readGoCIWorkflow(t)
+	publisher := workflowJob(t, workflow, "publish_validation_receipt", "go_bump")
+	script := workflowStepRun(t, workflowStep(t, publisher, "Verify validation ran on this platform", "Checkout validated pull-request source"))
+	const hosted = `"ubuntu-latest"|Linux|X64`
+	for name, c := range map[string]struct{ lint, test, self, want string }{
+		"same default platform":          {hosted, hosted, hosted, "true"},
+		"variable changed before retry":  {hosted, hosted, `["self-hosted","sneat-vm"]|Linux|X64`, "false"},
+		"validated elsewhere":            {`["self-hosted","sneat-vm"]|Linux|X64`, `["self-hosted","sneat-vm"]|Linux|X64`, hosted, "false"},
+		"lint on other architecture":     {`"ubuntu-latest"|Linux|ARM64`, hosted, hosted, "false"},
+		"test on other platform":         {hosted, `"ubuntu-latest"|macOS|X64`, hosted, "false"},
+		"identical non-default platform": {`["self-hosted"]|Linux|X64`, `["self-hosted"]|Linux|X64`, `["self-hosted"]|Linux|X64`, "false"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			output := filepath.Join(t.TempDir(), "github-output")
+			if out, err := runWorkflowBash(script, map[string]string{"GITHUB_OUTPUT": output, "LINT_PLATFORM": c.lint, "TEST_PLATFORM": c.test, "SELF_PLATFORM": c.self}); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			got, err := os.ReadFile(output)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(string(got)) != "publish="+c.want {
+				t.Fatalf("output = %q, want publish=%s", got, c.want)
+			}
+		})
+	}
+}
+
+func TestPublicCIWorkflowStaysGitHubHosted(t *testing.T) {
+	ci, err := os.ReadFile(filepath.Join(".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(ci), "CI_RUNS_ON") {
+		t.Fatal("this public repository's own CI must never run on a self-hosted runner")
 	}
 }
 

@@ -320,13 +320,18 @@ env:
   CI_POLICY_VALIDATE_ON_MAIN: ${{ inputs.validate_on_main }}
   CI_POLICY_EXACT_TREE_VALIDATION_REUSE: ${{ inputs.reuse_exact_tree_validation }}
   CI_POLICY_VALIDATION_RECEIPT_RETENTION_DAYS: ${{ inputs.validation_receipt_retention_days }}
+  # The resolved runner selection, after the private-repository check, so a
+  # runner change forces revalidation instead of reusing an old receipt.
+  CI_POLICY_RUNS_ON: ${{ (github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"' }}
 
 jobs:
 
   validation_reuse:
     name: Resolve reusable pull-request validation
-    if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    # Exact-tree reuse is off for any non-default runner selection: a receipt
+    # is never accepted there, so self-hosted runs always validate in full.
+    if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"' }}
+    runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     timeout-minutes: 3
     # The optimization itself is never a new gate. A checkout, setup, API, or
     # verifier failure leaves outputs empty and the existing full jobs run.
@@ -367,8 +372,16 @@ jobs:
     needs: [ validation_reuse ]
     # A skipped or failed resolver means there is no verified receipt. Continue
     # with the longstanding full lint path; only an explicit true may skip it.
-    if: ${{ !cancelled() && needs.validation_reuse.outputs.reuse_valid != 'true' }}
-    runs-on: ubuntu-latest
+    # A retained resolver result is honoured only while the CURRENT runner
+    # selection is still the default, so a selector change across a partial
+    # retry always validates in full.
+    if: ${{ !cancelled() && !(needs.validation_reuse.outputs.reuse_valid == 'true' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
+    # The runner selection, OS and architecture this job actually ran on. Job
+    # outputs of successful jobs survive "re-run failed jobs", so the receipt
+    # publisher can refuse to certify a validation that ran elsewhere.
+    outputs:
+      platform: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -951,7 +964,12 @@ jobs:
     name: Build & test
     needs: [ validation_reuse ]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
+    # The runner selection, OS and architecture this job actually ran on. Job
+    # outputs of successful jobs survive "re-run failed jobs", so the receipt
+    # publisher can refuse to certify a validation that ran elsewhere.
+    outputs:
+      platform: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}
     permissions:
       contents: write
     defaults:
@@ -1427,7 +1445,7 @@ jobs:
         run: npm install -g firebase-tools
         # run: curl -sL firebase.tools | bash
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && (!inputs.code_coverage || github.ref != 'refs/heads/main') && inputs.min_test_coverage_percent == '' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && (!inputs.code_coverage || github.ref != 'refs/heads/main') && inputs.min_test_coverage_percent == '' }}
         run: go test ./...
         name: Run tests without coverage
         shell: bash
@@ -1435,7 +1453,7 @@ jobs:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/${{ inputs.GOOGLE_APPLICATION_CREDENTIALS }}
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.additional_go_test_path }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.additional_go_test_path }}
         run: go test ${{ inputs.additional_go_test_path }}
         name: Run additional go test
         shell: bash
@@ -1443,7 +1461,7 @@ jobs:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/${{ inputs.GOOGLE_APPLICATION_CREDENTIALS }}
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && ((inputs.code_coverage && github.ref == 'refs/heads/main') || inputs.min_test_coverage_percent != '') }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && ((inputs.code_coverage && github.ref == 'refs/heads/main') || inputs.min_test_coverage_percent != '') }}
         name: Run tests with coverage
         run: |
           if [[ -n "$COVERAGE_COMMAND" ]]; then
@@ -1457,7 +1475,7 @@ jobs:
           FIREBASE_PROJECT_ID: ${{ secrets.FIREBASE_PROJECT_ID }}
           GOOGLE_APPLICATION_CREDENTIALS: ${{ runner.temp }}/${{ inputs.GOOGLE_APPLICATION_CREDENTIALS }}
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.code_coverage && github.ref == 'refs/heads/main' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.code_coverage && github.ref == 'refs/heads/main' }}
         name: Upload coverage to Coveralls
         uses: shogo82148/actions-goveralls@v1
         continue-on-error: true
@@ -1467,7 +1485,7 @@ jobs:
           github-token: ${{ secrets.GH_TOKEN }}
           path-to-profile: profile.cov
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.min_test_coverage_percent != '' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.min_test_coverage_percent != '' }}
         name: Check test coverage
         shell: bash
         run: |
@@ -1483,7 +1501,7 @@ jobs:
             awk 'NR>1 && NF>=3 { b=$1; if (!(b in order)) { order[b]=++n; blocks[n]=b }; stmts[b]=$(NF-1)+0; hits[b]+=($NF+0) } END { for (i=1; i<=n; i++) { b=blocks[i]; if (stmts[b]>0 && hits[b]==0) { print b, stmts[b], 0; bad=1 } } if (bad) { print "100% coverage requires zero uncovered statements"; exit 1 } }' profile.cov
           fi
 
-      - if: ${{ needs.validation_reuse.outputs.reuse_valid != 'true' && inputs.min_test_coverage_percent != '' }}
+      - if: ${{ !(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '"ubuntu-latest"') && inputs.min_test_coverage_percent != '' }}
         run: go tool cover -func=profile.cov | tail -n 1
 
       # Upload only a build that compiled and whose tests (including any
@@ -1532,14 +1550,37 @@ jobs:
       ${{ always() && inputs.reuse_exact_tree_validation &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          needs.go_test_build.result == 'success' && needs.go_lint.result == 'success' }}
-    runs-on: ubuntu-latest
+          needs.go_test_build.result == 'success' && needs.go_lint.result == 'success' &&
+          ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"' }}
+    runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     timeout-minutes: 3
     steps:
+      # Publish only when both validation jobs recorded the same selector, OS
+      # and architecture as this job, and that selector is the default. This
+      # holds across partial retries: the validation outputs were recorded when
+      # those jobs ran, this job's values are read now.
+      - name: Verify validation ran on this platform
+        id: platform
+        env:
+          LINT_PLATFORM: ${{ needs.go_lint.outputs.platform }}
+          TEST_PLATFORM: ${{ needs.go_test_build.outputs.platform }}
+          SELF_PLATFORM: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}
+        run: |
+          publish=false
+          default='"ubuntu-latest"'
+          if [ "$LINT_PLATFORM" = "$SELF_PLATFORM" ] && [ "$TEST_PLATFORM" = "$SELF_PLATFORM" ] && [ "${SELF_PLATFORM%%|*}" = "$default" ]; then
+            publish=true
+          else
+            echo "::notice::No validation receipt: validation and publication did not run on the same default platform."
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       - name: Checkout validated pull-request source
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/checkout@v7
 
       - name: Checkout exact validation receipt tool
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/checkout@v7
         with:
           repository: ${{ job.workflow_repository }}
@@ -1548,12 +1589,14 @@ jobs:
           persist-credentials: false
 
       - name: Install Go for validation receipt tool
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/setup-go@v7
         with:
           go-version-file: .strongo-cicd-validation-tool/go.mod
           cache: false
 
       - name: Create exact-tree validation receipt
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         working-directory: .strongo-cicd-validation-tool
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -1571,6 +1614,7 @@ jobs:
         run: go run ./cmd/ci-validation-receipt create
 
       - name: Upload exact-tree validation receipt
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: ci-validation-receipt
@@ -1585,8 +1629,8 @@ jobs:
       ${{ !cancelled() && !inputs.disable-version-bumping && github.ref == 'refs/heads/main' &&
           needs.go_test_build.result == 'success' &&
           (needs.go_lint.result == 'success' ||
-           (needs.go_lint.result == 'skipped' && needs.validation_reuse.outputs.reuse_valid == 'true')) }}
-    runs-on: ubuntu-latest
+           (needs.go_lint.result == 'skipped' && needs.validation_reuse.outputs.reuse_valid == 'true' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"')) }}
+    runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     needs: [ validation_reuse, go_test_build, go_lint ]
     permissions:
       contents: write
