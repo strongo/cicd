@@ -53,6 +53,16 @@ discouraged: it silently takes whatever last landed upstream.
 > A moving tag that is only as fresh as someone remembering to move it gives the
 > appearance of a pin without the guarantee. Pin an exact tag instead.
 
+## Choosing the runner (`CI_RUNS_ON`)
+
+Jobs in `workflow.yml` run on `runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}`.
+With the `CI_RUNS_ON` Actions variable unset, or in a public repository (where
+it is ignored), they run on GitHub-hosted `ubuntu-latest`, exactly as before.
+A private repository can set it to a JSON runner spec such as
+`["self-hosted","linux","sneat-vm"]`; unset it to switch back. Exact-tree
+validation-receipt reuse is off for any non-default selection, so self-hosted
+runs always validate in full and never publish or accept a receipt.
+
 ## CI cache policy
 
 The reusable Go workflow restores a single cache of Go modules and compiled Go

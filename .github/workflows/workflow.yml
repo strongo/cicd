@@ -328,7 +328,9 @@ jobs:
 
   validation_reuse:
     name: Resolve reusable pull-request validation
-    if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    # Exact-tree reuse is off for any non-default runner selection: a receipt
+    # is never accepted there, so self-hosted runs always validate in full.
+    if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"' }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     timeout-minutes: 3
     # The optimization itself is never a new gate. A checkout, setup, API, or
@@ -372,6 +374,11 @@ jobs:
     # with the longstanding full lint path; only an explicit true may skip it.
     if: ${{ !cancelled() && needs.validation_reuse.outputs.reuse_valid != 'true' }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
+    # The runner selection, OS and architecture this job actually ran on. Job
+    # outputs of successful jobs survive "re-run failed jobs", so the receipt
+    # publisher can refuse to certify a validation that ran elsewhere.
+    outputs:
+      platform: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -955,6 +962,11 @@ jobs:
     needs: [ validation_reuse ]
     if: ${{ !cancelled() }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
+    # The runner selection, OS and architecture this job actually ran on. Job
+    # outputs of successful jobs survive "re-run failed jobs", so the receipt
+    # publisher can refuse to certify a validation that ran elsewhere.
+    outputs:
+      platform: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}
     permissions:
       contents: write
     defaults:
@@ -1535,14 +1547,37 @@ jobs:
       ${{ always() && inputs.reuse_exact_tree_validation &&
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
-          needs.go_test_build.result == 'success' && needs.go_lint.result == 'success' }}
+          needs.go_test_build.result == 'success' && needs.go_lint.result == 'success' &&
+          ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"' }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     timeout-minutes: 3
     steps:
+      # Publish only when both validation jobs recorded the same selector, OS
+      # and architecture as this job, and that selector is the default. This
+      # holds across partial retries: the validation outputs were recorded when
+      # those jobs ran, this job's values are read now.
+      - name: Verify validation ran on this platform
+        id: platform
+        env:
+          LINT_PLATFORM: ${{ needs.go_lint.outputs.platform }}
+          TEST_PLATFORM: ${{ needs.go_test_build.outputs.platform }}
+          SELF_PLATFORM: ${{ env.CI_POLICY_RUNS_ON }}|${{ runner.os }}|${{ runner.arch }}
+        run: |
+          publish=false
+          default='"ubuntu-latest"'
+          if [ "$LINT_PLATFORM" = "$SELF_PLATFORM" ] && [ "$TEST_PLATFORM" = "$SELF_PLATFORM" ] && [ "${SELF_PLATFORM%%|*}" = "$default" ]; then
+            publish=true
+          else
+            echo "::notice::No validation receipt: validation and publication did not run on the same default platform."
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       - name: Checkout validated pull-request source
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/checkout@v7
 
       - name: Checkout exact validation receipt tool
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/checkout@v7
         with:
           repository: ${{ job.workflow_repository }}
@@ -1551,12 +1586,14 @@ jobs:
           persist-credentials: false
 
       - name: Install Go for validation receipt tool
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/setup-go@v7
         with:
           go-version-file: .strongo-cicd-validation-tool/go.mod
           cache: false
 
       - name: Create exact-tree validation receipt
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         working-directory: .strongo-cicd-validation-tool
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -1574,6 +1611,7 @@ jobs:
         run: go run ./cmd/ci-validation-receipt create
 
       - name: Upload exact-tree validation receipt
+        if: ${{ steps.platform.outputs.publish == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: ci-validation-receipt
