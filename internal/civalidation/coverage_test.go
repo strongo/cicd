@@ -6,7 +6,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"hash/crc32"
 	"io"
 	"net/http"
 	"strings"
@@ -139,29 +141,88 @@ func TestResolveFailsClosedOnEveryAPIFailure(t *testing.T) {
 	}
 }
 
-func TestResolveRefusesAmbiguousOrUnverifiableEvidence(t *testing.T) {
-	good := zipOf(t, ReceiptFile, validReceipt)
+func acceptedReceipt() Receipt {
+	return Receipt{Schema: ReceiptSchema, Repository: testRepository, PullRequest: PullRequest{Number: 9, HeadRef: "feature", HeadSHA: testHeadSHA}, Checkout: Checkout{SHA: testCheckoutSHA, Tree: testLandedTree}, Workflow: Workflow{Revision: testWorkflowSHA, RunID: 123, RunAttempt: 1, WorkflowID: 77}, Policy: PolicyBinding{Digest: testPolicyDigest}, RequiredJobs: map[string]string{"go_lint": "success", "go_test_build": "success"}}
+}
+
+// corruptDeflateArchive holds a complete, valid receipt followed by a corrupt
+// DEFLATE block. The JSON decoder accepts the object; only the decompressor's
+// own error, reported on Close, shows the entry is damaged.
+func corruptDeflateArchive(t *testing.T, receipt []byte) []byte {
+	t.Helper()
+	// A non-final stored block carrying the receipt, then a block header with
+	// the reserved type. The receipt is under 64 KiB, so LEN fits two bytes.
+	length := uint16(len(receipt))
+	var compressed bytes.Buffer
+	compressed.Write([]byte{0x00, byte(length), byte(length >> 8), byte(^length), byte(^length >> 8)})
+	compressed.Write(receipt)
+	compressed.WriteByte(0x07)
+	var buffer bytes.Buffer
+	writer := zip.NewWriter(&buffer)
+	file, err := writer.CreateRaw(&zip.FileHeader{Name: ReceiptFile, Method: zip.Deflate, CRC32: crc32.ChecksumIEEE(receipt), UncompressedSize64: uint64(len(receipt)), CompressedSize64: uint64(compressed.Len())})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(compressed.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buffer.Bytes()
+}
+
+func TestResolveAcceptsTheBaselineReceipt(t *testing.T) {
+	s := newScenario(t, receiptArchive(t, acceptedReceipt()))
+	decision, err := s.resolve(t)
+	if err != nil || !decision.Reuse || decision.ReceiptRunID != 123 {
+		t.Fatalf("baseline must be accepted: %+v, %v", decision, err)
+	}
+}
+
+// Each case changes exactly one property of the accepted baseline and must be
+// refused for that property's own reason, so removing a single check fails
+// exactly the case that depends on it.
+func TestResolveRefusesEachBrokenProperty(t *testing.T) {
+	baseline := receiptArchive(t, acceptedReceipt())
+	baselineJSON, err := json.Marshal(acceptedReceipt())
+	if err != nil {
+		t.Fatal(err)
+	}
+	withReceipt := func(mutate func(*Receipt)) []byte {
+		receipt := acceptedReceipt()
+		mutate(&receipt)
+		return receiptArchive(t, receipt)
+	}
+	unknownField := append(bytes.TrimSuffix(append([]byte{}, baselineJSON...), []byte("}")), []byte(`,"unknown":1}`)...)
 	cases := map[string]struct {
 		routes  map[string]func() (*http.Response, error)
 		archive []byte
 		digest  string
+		reason  string
 	}{
-		"current run without workflow ID": {routes: map[string]func() (*http.Response, error){"/actions/runs/456": body(`{"id":456}`)}},
-		"paginated runs":                  {routes: map[string]func() (*http.Response, error){"/workflows/": body(`{"total_count":2,"workflow_runs":[]}`)}},
-		"paginated artifacts":             {routes: map[string]func() (*http.Response, error){"/artifacts?": body(`{"total_count":2,"artifacts":[]}`)}},
-		"missing digest":                  {digest: "none"},
-		"not a zip":                       {archive: []byte("plain")},
-		"wrong entry name":                {archive: zipOf(t, "other.json", validReceipt)},
-		"invalid receipt JSON":            {archive: zipOf(t, ReceiptFile, "{")},
-		"unknown receipt field":           {archive: zipOf(t, ReceiptFile, `{"unknown":1}`)},
-		"unsupported schema":              {archive: zipOf(t, ReceiptFile, `{"schema":2}`)},
-		"invalid checkout SHA":            {archive: zipOf(t, ReceiptFile, `{"schema":1,"repository":"`+testRepository+`","pull_request":{"number":9,"head_ref":"feature","head_sha":"`+testHeadSHA+`"},"checkout":{"sha":"zz","tree":"`+testLandedTree+`"},"workflow":{"revision":"`+testWorkflowSHA+`","run_id":123,"run_attempt":0,"workflow_id":77}}`)},
+		"current run without workflow ID": {routes: map[string]func() (*http.Response, error){"/actions/runs/456": body(`{"id":456}`)}, reason: "current workflow run has no workflow ID"},
+		"paginated runs":                  {routes: map[string]func() (*http.Response, error){"/workflows/": body(`{"total_count":2,"workflow_runs":[]}`)}, reason: "pull request run result is paginated"},
+		"paginated artifacts":             {routes: map[string]func() (*http.Response, error){"/artifacts?": body(`{"total_count":2,"artifacts":[]}`)}, reason: "receipt artifact result is paginated"},
+		"missing digest":                  {digest: "none", reason: "no valid SHA-256 digest"},
+		"digest mismatch":                 {digest: "sha256:" + strings.Repeat("0", 64), reason: "digest mismatch"},
+		"not a zip":                       {archive: []byte("plain"), reason: "open receipt artifact"},
+		"wrong entry name":                {archive: zipOf(t, "other.json", string(baselineJSON)), reason: "exactly one small"},
+		"invalid receipt JSON":            {archive: zipOf(t, ReceiptFile, "{"), reason: "decode receipt"},
+		"unknown receipt field":           {archive: zipOf(t, ReceiptFile, string(unknownField)), reason: "unknown field"},
+		"corrupt deflate after receipt":   {archive: corruptDeflateArchive(t, baselineJSON), reason: "close receipt"},
+		"unsupported schema":              {archive: withReceipt(func(r *Receipt) { r.Schema = 2 }), reason: "unsupported receipt schema 2"},
+		"invalid checkout SHA":            {archive: withReceipt(func(r *Receipt) { r.Checkout.SHA = "zz" }), reason: "invalid checkout SHA"},
+		"other repository":                {archive: withReceipt(func(r *Receipt) { r.Repository = "x/y" }), reason: "repository mismatch"},
+		"other landed tree":               {archive: withReceipt(func(r *Receipt) { r.Checkout.Tree = strings.Repeat("9", 40) }), reason: "landed tree mismatch"},
+		"other policy":                    {archive: withReceipt(func(r *Receipt) { r.Policy.Digest = "sha256:" + strings.Repeat("1", 64) }), reason: "validation policy mismatch"},
+		"failed required job":             {archive: withReceipt(func(r *Receipt) { r.RequiredJobs["go_lint"] = "failure" }), reason: "required job conclusions"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			archive := c.archive
 			if archive == nil {
-				archive = good
+				archive = baseline
 			}
 			s := newScenario(t, archive)
 			s.routes = c.routes
@@ -172,8 +233,8 @@ func TestResolveRefusesAmbiguousOrUnverifiableEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if decision.Reuse {
-				t.Fatalf("evidence must not be accepted: %+v", decision)
+			if decision.Reuse || !strings.Contains(decision.Reason, c.reason) {
+				t.Fatalf("decision = %+v, want refusal containing %q", decision, c.reason)
 			}
 		})
 	}

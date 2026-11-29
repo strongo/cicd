@@ -327,13 +327,18 @@ func receiptFromArchive(archive []byte) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, err
 	}
-	// Closing a read-only archive entry cannot lose data, so its error is moot.
-	defer func() { _ = file.Close() }()
 	var receipt Receipt
 	decoder := json.NewDecoder(io.LimitReader(file, 64<<10))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&receipt); err != nil {
+		_ = file.Close()
 		return Receipt{}, fmt.Errorf("decode receipt: %w", err)
+	}
+	// A DEFLATE entry can hold a complete JSON object followed by a corrupt
+	// block: the decoder succeeds on the object while the decompressor keeps the
+	// error and reports it only on Close, so Close decides acceptance.
+	if err := file.Close(); err != nil {
+		return Receipt{}, fmt.Errorf("close receipt: %w", err)
 	}
 	return receipt, nil
 }
