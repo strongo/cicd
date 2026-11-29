@@ -326,7 +326,7 @@ jobs:
   validation_reuse:
     name: Resolve reusable pull-request validation
     if: ${{ (inputs.reuse_exact_tree_validation || !inputs.validate_on_main) && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 3
     # The optimization itself is never a new gate. A checkout, setup, API, or
     # verifier failure leaves outputs empty and the existing full jobs run.
@@ -368,7 +368,7 @@ jobs:
     # A skipped or failed resolver means there is no verified receipt. Continue
     # with the longstanding full lint path; only an explicit true may skip it.
     if: ${{ !cancelled() && needs.validation_reuse.outputs.reuse_valid != 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     defaults:
       run:
         working-directory: ${{ inputs.working_directory }}
@@ -951,7 +951,7 @@ jobs:
     name: Build & test
     needs: [ validation_reuse ]
     if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: write
     defaults:
@@ -1533,7 +1533,7 @@ jobs:
           github.event_name == 'pull_request' &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           needs.go_test_build.result == 'success' && needs.go_lint.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     timeout-minutes: 3
     steps:
       - name: Checkout validated pull-request source
@@ -1586,7 +1586,7 @@ jobs:
           needs.go_test_build.result == 'success' &&
           (needs.go_lint.result == 'success' ||
            (needs.go_lint.result == 'skipped' && needs.validation_reuse.outputs.reuse_valid == 'true')) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     needs: [ validation_reuse, go_test_build, go_lint ]
     permissions:
       contents: write

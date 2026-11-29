@@ -36,7 +36,7 @@ jobs:
 
   release_calculator_regression:
     name: Release calculator regression
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: read
 
@@ -347,7 +347,7 @@ jobs:
 
   composite_action:
     name: Composite action smoke test
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(vars.CI_RUNS_ON || '"ubuntu-latest"') }}
     permissions:
       contents: read
     steps:
