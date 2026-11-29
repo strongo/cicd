@@ -257,10 +257,8 @@ func normalizeRunsOn(raw string) (string, error) {
 }
 
 func PolicyDigest(policy Policy) (string, error) {
-	canonical, err := json.Marshal(policy)
-	if err != nil {
-		return "", err
-	}
+	// Marshalling cannot fail: Policy holds only strings, booleans and ints.
+	canonical, _ := json.Marshal(policy)
 	digest := sha256.Sum256(canonical)
 	return "sha256:" + hex.EncodeToString(digest[:]), nil
 }
