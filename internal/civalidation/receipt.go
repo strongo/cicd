@@ -1,10 +1,11 @@
 package civalidation
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"math/big"
 	"os"
@@ -249,16 +250,30 @@ func normalizeRunsOn(raw string) (string, error) {
 	if raw == "" {
 		return defaultRunsOn, nil
 	}
-	var compact bytes.Buffer
-	if err := json.Compact(&compact, []byte(raw)); err != nil {
+	var validated json.RawMessage
+	if err := jsonv2.Unmarshal([]byte(raw), &validated, json.DefaultOptionsV1()); err != nil {
+		// Compact's native formatter and typed Unmarshal locate a truncated
+		// number differently. Keep the formatter's legacy byte position while
+		// retaining the supported conversion's concrete error and diagnostic.
+		_, formatErr := jsontext.AppendFormat(nil, raw, json.ReportErrorsWithLegacySemantics(true),
+			jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true), jsontext.PreserveRawStrings(true))
+		if legacy, ok := err.(*json.SyntaxError); ok {
+			if syntax, ok := formatErr.(*jsontext.SyntacticError); ok {
+				legacy.Offset = syntax.ByteOffset
+			}
+		}
 		return "", fmt.Errorf("CI_POLICY_RUNS_ON must be JSON: %w", err)
 	}
-	return compact.String(), nil
+	compact := jsontext.Value(validated)
+	// Validation above establishes one complete value. Compact preserves raw
+	// strings, number lexemes, duplicate names and invalid UTF-8 like before.
+	_ = compact.Compact()
+	return string(compact), nil
 }
 
 func PolicyDigest(policy Policy) (string, error) {
 	// Marshalling cannot fail: Policy holds only strings, booleans and ints.
-	canonical, _ := json.Marshal(policy)
+	canonical, _ := jsonv2.Marshal(policy, json.DefaultOptionsV1())
 	digest := sha256.Sum256(canonical)
 	return "sha256:" + hex.EncodeToString(digest[:]), nil
 }

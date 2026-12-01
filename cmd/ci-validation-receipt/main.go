@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"os"
 	"os/exec"
@@ -78,7 +80,7 @@ func create() {
 		Policy:       civalidation.PolicyBinding{Digest: digest},
 		RequiredJobs: map[string]string{"go_lint": required("CI_RECEIPT_LINT_CONCLUSION"), "go_test_build": required("CI_RECEIPT_TEST_CONCLUSION")},
 	}
-	encoded, err := json.MarshalIndent(receipt, "", "  ")
+	encoded, err := jsonv2.Marshal(receipt, json.DefaultOptionsV1(), jsontext.WithIndent("  "))
 	if err != nil {
 		fatalf("encode receipt: %v", err)
 	}
