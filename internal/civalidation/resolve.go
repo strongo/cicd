@@ -7,6 +7,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"net/http"
@@ -271,7 +273,7 @@ func (r resolver) getJSON(ctx context.Context, path string, target any) error {
 	if err != nil {
 		return err
 	}
-	if err := json.Unmarshal(body, target); err != nil {
+	if err := jsonv2.Unmarshal(body, target, json.DefaultOptionsV1()); err != nil {
 		return fmt.Errorf("decode JSON: %w", err)
 	}
 	return nil
@@ -327,10 +329,8 @@ func receiptFromArchive(archive []byte) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, err
 	}
-	var receipt Receipt
-	decoder := json.NewDecoder(io.LimitReader(file, 64<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&receipt); err != nil {
+	receipt, err := decodeFirstReceipt(io.LimitReader(file, 64<<10))
+	if err != nil {
 		_ = file.Close()
 		return Receipt{}, fmt.Errorf("decode receipt: %w", err)
 	}
@@ -339,6 +339,23 @@ func receiptFromArchive(archive []byte) (Receipt, error) {
 	// error and reports it only on Close, so Close decides acceptance.
 	if err := file.Close(); err != nil {
 		return Receipt{}, fmt.Errorf("close receipt: %w", err)
+	}
+	return receipt, nil
+}
+
+// decodeFirstReceipt validates one complete frame before strict typed decoding.
+// Trailing input stays outside this legacy first-value acceptance boundary.
+func decodeFirstReceipt(in io.Reader) (Receipt, error) {
+	var raw json.RawMessage
+	if err := jsonv2.UnmarshalDecode(jsontext.NewDecoder(in), &raw, json.DefaultOptionsV1()); err != nil {
+		if err.Error() == "unexpected end of JSON input" {
+			err = io.ErrUnexpectedEOF
+		}
+		return Receipt{}, err
+	}
+	var receipt Receipt
+	if err := jsonv2.Unmarshal(raw, &receipt, json.DefaultOptionsV1(), jsonv2.RejectUnknownMembers(true)); err != nil {
+		return Receipt{}, err
 	}
 	return receipt, nil
 }
