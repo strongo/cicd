@@ -1,6 +1,8 @@
 package forbiddenimports
 
 import (
+	jsonv1 "encoding/json"
+	"encoding/json/v2"
 	"strings"
 	"testing"
 )
@@ -114,6 +116,30 @@ func TestDecodePackages(t *testing.T) {
 	}
 	if _, err := DecodePackages(strings.NewReader(`{"ImportPath":`)); err == nil {
 		t.Error("truncated JSON was accepted")
+	}
+}
+
+func TestDecodePackages_PreservesLegacySemantics(t *testing.T) {
+	raw := `{"importpath":"a","IMPORTS":["x"],"importpath":"a2"}
+{"ImportPath":"b","TestImports":null,"XTestImports":["z"]}`
+	dec := jsonv1.NewDecoder(strings.NewReader(raw))
+	var want []Package
+	for {
+		var p Package
+		if err := dec.Decode(&p); err != nil {
+			break
+		}
+		want = append(want, p)
+	}
+	got, err := DecodePackages(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("DecodePackages: %v", err)
+	}
+	if len(got) != len(want) || got[0].ImportPath != want[0].ImportPath || got[1].TestImports != nil || got[1].XTestImports[0] != "z" {
+		t.Fatalf("DecodePackages() = %#v, want %#v", got, want)
+	}
+	if _, err := json.Marshal(got, jsonv1.DefaultOptionsV1()); err != nil {
+		t.Fatal(err)
 	}
 }
 
