@@ -11,6 +11,8 @@ package forbiddenimports
 import (
 	"bufio"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"io"
 	"sort"
@@ -182,11 +184,11 @@ func allowed(rules []Rule, pkg, imp string) bool {
 
 // DecodePackages reads the concatenated JSON objects `go list -json` prints.
 func DecodePackages(r io.Reader) ([]Package, error) {
-	dec := json.NewDecoder(bufio.NewReader(r))
+	dec := jsontext.NewDecoder(bufio.NewReader(r))
 	var pkgs []Package
 	for {
 		var p Package
-		if err := dec.Decode(&p); err == io.EOF {
+		if err := jsonv2.UnmarshalDecode(dec, &p, json.DefaultOptionsV1()); err == io.EOF {
 			return pkgs, nil
 		} else if err != nil {
 			return nil, fmt.Errorf("decode go list output: %w", err)
