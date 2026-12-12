@@ -1667,6 +1667,7 @@ jobs:
       # It does not create a release; the guarded git-tag step below remains the
       # sole publisher. Keep the config runner-local so consumers need no files.
       - if: ${{ github.ref == 'refs/heads/main' }}
+        id: cliff_config
         name: Prepare git-cliff configuration
         env:
           PREFIX: ${{ inputs.tag_prefix }}
@@ -1677,25 +1678,32 @@ jobs:
           # this file, never from the action's `args`, which the action
           # pastes unquoted into shell source. Escape it here for the regex
           # and for the TOML strings it lands in.
-          if ! git check-ref-format "refs/tags/${PREFIX}0.0.0"; then
-            echo "::error title=Invalid tag_prefix::tag_prefix followed by a version must be a valid Git tag name."
+          # git check-ref-format accepts refs/tags/-v0.0.0, but git tag refuses
+          # to create a tag whose name starts with "-", so refuse that too.
+          if ! git check-ref-format "refs/tags/${PREFIX}0.0.0" || [[ "$PREFIX" == -* ]]; then
+            echo "::error title=Invalid tag_prefix::tag_prefix followed by a version must be a valid Git tag name, and must not start with '-'."
             exit 1
           fi
+          regex_prefix=""
           toml_prefix=""
           toml_regex=""
           for ((i = 0; i < ${#PREFIX}; i++)); do
             char="${PREFIX:i:1}"
             case "$char" in
-              '"') toml_prefix+='\"'; toml_regex+='\"' ;;
-              '\') toml_prefix+='\\'; toml_regex+='\\\\' ;;
+              '"') regex_prefix+='"'; toml_prefix+='\"'; toml_regex+='\"' ;;
+              '\') regex_prefix+='\\'; toml_prefix+='\\'; toml_regex+='\\\\' ;;
               '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$')
-                toml_prefix+="$char"; toml_regex+='\\'"$char" ;;
-              *) toml_prefix+="$char"; toml_regex+="$char" ;;
+                regex_prefix+='\'"$char"; toml_prefix+="$char"; toml_regex+='\\'"$char" ;;
+              *) regex_prefix+="$char"; toml_prefix+="$char"; toml_regex+="$char" ;;
             esac
           done
           # SemVer core without leading zeros, as validate-published-artifact.yml
           # checks it: v01.2.3 is not a release.
           semver_core='(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
+          # Also handed to git-cliff through its step env: a runner-level
+          # GIT_CLIFF__GIT__TAG_PATTERN or GIT_CLIFF_TAG_PATTERN would
+          # otherwise override the TOML entry below.
+          printf 'tag_pattern=^%s%s$\n' "$regex_prefix" "$semver_core" >> "$GITHUB_OUTPUT"
           {
             printf '%s\n' '[bump]'
             printf 'initial_tag = "%s0.0.0"\n' "$toml_prefix"
@@ -1712,13 +1720,20 @@ jobs:
       # `content` output; the resolver below converts it to bare SemVer.
       # Full history above is required because git-cliff examines commits since
       # the last matching tag. A breaking change under v0 is a minor bump.
-      # The tag pattern comes from the generated config's [git] tag_pattern:
-      # the action pastes `args` unquoted into shell source, so caller text
-      # such as tag_prefix must never appear in it (strongo/cicd#124).
+      # The tag pattern comes from the Prepare step, through env and the
+      # generated config: the action pastes `args` unquoted into shell source,
+      # so caller text such as tag_prefix must never appear in it
+      # (strongo/cicd#124).
       - if: ${{ github.ref == 'refs/heads/main' }}
         id: bump_dry
         name: Compute next version from Git history
         uses: orhun/git-cliff-action@v4.9.1
+        env:
+          # Our pattern must beat any runner-level value: git-cliff reads
+          # GIT_CLIFF__GIT__TAG_PATTERN after the TOML file, and
+          # GIT_CLIFF_TAG_PATTERN stands in for --tag-pattern.
+          GIT_CLIFF_TAG_PATTERN: ${{ steps.cliff_config.outputs.tag_pattern }}
+          GIT_CLIFF__GIT__TAG_PATTERN: ${{ steps.cliff_config.outputs.tag_pattern }}
         with:
           version: v2.13.1
           config: ${{ runner.temp }}/cicd-git-cliff.toml
@@ -1760,8 +1775,9 @@ jobs:
           semver_core='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           # Checked assignments, not process substitution: a failed Git lookup
           # must fail the step, never read as "no tags".
-          all_tags="$(git tag --list "${PREFIX}*" --sort=-v:refname)"
-          head_tags="$(git tag --points-at HEAD --list "${PREFIX}*")"
+          # `--` keeps a prefix such as "-v" from reading as an option.
+          all_tags="$(git tag --list --sort=-v:refname -- "${PREFIX}*")"
+          head_tags="$(git tag --points-at HEAD --list -- "${PREFIX}*")"
           latest_tag=""
           while IFS= read -r candidate_tag; do
             candidate_version="${candidate_tag#"$PREFIX"}"
@@ -1788,7 +1804,7 @@ jobs:
           done <<< "$head_tags"
           if [ -n "$latest_tag" ]; then
             ancestor_status=0
-            git merge-base --is-ancestor "$latest_tag" HEAD || ancestor_status=$?
+            git merge-base --is-ancestor "refs/tags/$latest_tag" HEAD || ancestor_status=$?
             case "$ancestor_status" in
               0) ;;
               1)

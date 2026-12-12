@@ -413,8 +413,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		// The range must now point at a synthetic "v0.0.0..HEAD" baseline
 		// (not empty) so git-cliff computes a real bump instead of falling
 		// back to initial_tag.
-		if got := githubOutput(t, outputFile, "range"); got != "v0.0.0..HEAD" {
-			t.Fatalf("range = %q, want v0.0.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "v0.0.0..HEAD" {
+			t.Fatalf("range_arg = %q, want v0.0.0..HEAD", got)
 		}
 		// The synthetic tag must actually exist...
 		tagCmd := exec.Command("git", "rev-parse", "-q", "--verify", "refs/tags/v0.0.0")
@@ -443,8 +443,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve previous release tag: %v\n%s", err, output)
 		}
-		if got := githubOutput(t, outputFile, "range"); got != "backend/v0.0.0..HEAD" {
-			t.Fatalf("range = %q, want backend/v0.0.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "backend/v0.0.0..HEAD" {
+			t.Fatalf("range_arg = %q, want backend/v0.0.0..HEAD", got)
 		}
 		tagCmd := exec.Command("git", "rev-parse", "-q", "--verify", "refs/tags/backend/v0.0.0")
 		tagCmd.Dir = repository
@@ -470,8 +470,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		if got := githubOutput(t, outputFile, "previous_version"); got != "0.10.0" {
 			t.Fatalf("previous_version = %q, want 0.10.0", got)
 		}
-		if got := githubOutput(t, outputFile, "range"); got != "v0.10.0..HEAD" {
-			t.Fatalf("range = %q, want v0.10.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "v0.10.0..HEAD" {
+			t.Fatalf("range_arg = %q, want v0.10.0..HEAD", got)
 		}
 		// An already-tagged repo must never take the cold-start path.
 		if got := githubOutput(t, outputFile, "cold_start"); got != "false" {
@@ -507,8 +507,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		if got := githubOutput(t, outputFile, "latest_tag"); got != "backend/v0.5.0" {
 			t.Fatalf("latest_tag = %q, want backend/v0.5.0", got)
 		}
-		if got := githubOutput(t, outputFile, "range"); got != "backend/v0.5.0..HEAD" {
-			t.Fatalf("range = %q, want backend/v0.5.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "backend/v0.5.0..HEAD" {
+			t.Fatalf("range_arg = %q, want backend/v0.5.0..HEAD", got)
 		}
 	})
 }
@@ -1514,9 +1514,7 @@ exit 1
 // not fail the build over a tool this suite does not otherwise depend on --
 // the other tests in this file cover the same shell contracts without it.
 func TestReleaseWorkflowResolvesVersionAgainstRealGitCliff(t *testing.T) {
-	if _, err := exec.LookPath("git-cliff"); err != nil {
-		t.Skip("git-cliff not on PATH; skipping real-binary version-resolution test")
-	}
+	requireGitCliff(t)
 
 	removeSyntheticTagScript := releaseWorkflowRunBlock(t, "Remove synthetic cold-start baseline tag")
 	resolvedBumpScript := releaseWorkflowRunBlock(t, "Resolve configured default bump")
@@ -1602,7 +1600,7 @@ func TestReleaseWorkflowResolvesVersionAgainstRealGitCliff(t *testing.T) {
 				t.Fatalf("cold_start = %q, want %q", coldStart, tc.wantColdStart)
 			}
 
-			proposed := runGitCliff(t, repo, invocation)
+			proposed := runGitCliff(t, repo, invocation, nil)
 			t.Logf("resolved version for %q: %s (argv=%q)", tc.name, proposed, invocation.argv)
 
 			if output, err := runBash(repo, removeSyntheticTagScript, map[string]string{"PREFIX": "v"}); err != nil {

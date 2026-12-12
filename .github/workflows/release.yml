@@ -460,6 +460,30 @@ jobs:
       rollback_targets: ${{ steps.capture_post.outputs.rollback_targets }}
 
     steps:
+      # A pushed tag is released as-is, so hold it to the same rule as the
+      # bump path (strongo/cicd#124): tag_prefix followed by SemVer whose
+      # numbers have no leading zeros (v01.2.3 is not SemVer). A pre-release
+      # or build suffix is allowed. Checked before anything is built,
+      # dispatched to a native build, or published.
+      - name: Require a SemVer release tag
+        if: ${{ github.ref_type == 'tag' }}
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          PREFIX: ${{ inputs.tag_prefix }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PREFIX" ] && [ "${TAG#"$PREFIX"}" = "$TAG" ]; then
+            echo "::error title=Release tag outside tag_prefix::Pushed tag '${TAG}' does not start with tag_prefix '${PREFIX}'; refusing to build or publish it."
+            exit 1
+          fi
+          version="${TAG#"$PREFIX"}"
+          semver_tag='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([-+][0-9A-Za-z.+-]+)?$'
+          if ! [[ "$version" =~ $semver_tag ]]; then
+            echo "::error title=Not a SemVer release tag::Pushed tag '${TAG}' is not tag_prefix '${PREFIX}' followed by SemVer such as 1.2.3 (no leading zeros, as in 01.2.3); refusing to build or publish it."
+            exit 1
+          fi
+
       # 1. Checkout the code with full history + all tags. Both GoReleaser (changelog /
       #    "current tag" detection) and the version bump step (deriving the next version
       #    from commits since the last tag) fail or under-tag on the default shallow clone.
@@ -850,6 +874,7 @@ jobs:
       # It does not create a release; the guarded git-tag step below remains the
       # sole publisher. Keep the config runner-local so consumers need no files.
       - name: Prepare git-cliff configuration
+        id: cliff_config
         if: ${{ github.ref_type != 'tag' }}
         env:
           PREFIX: ${{ inputs.tag_prefix }}
@@ -860,25 +885,32 @@ jobs:
           # this file, never from the action's `args`, which the action
           # pastes unquoted into shell source. Escape it here for the regex
           # and for the TOML strings it lands in.
-          if ! git check-ref-format "refs/tags/${PREFIX}0.0.0"; then
-            echo "::error title=Invalid tag_prefix::tag_prefix followed by a version must be a valid Git tag name."
+          # git check-ref-format accepts refs/tags/-v0.0.0, but git tag refuses
+          # to create a tag whose name starts with "-", so refuse that too.
+          if ! git check-ref-format "refs/tags/${PREFIX}0.0.0" || [[ "$PREFIX" == -* ]]; then
+            echo "::error title=Invalid tag_prefix::tag_prefix followed by a version must be a valid Git tag name, and must not start with '-'."
             exit 1
           fi
+          regex_prefix=""
           toml_prefix=""
           toml_regex=""
           for ((i = 0; i < ${#PREFIX}; i++)); do
             char="${PREFIX:i:1}"
             case "$char" in
-              '"') toml_prefix+='\"'; toml_regex+='\"' ;;
-              '\') toml_prefix+='\\'; toml_regex+='\\\\' ;;
+              '"') regex_prefix+='"'; toml_prefix+='\"'; toml_regex+='\"' ;;
+              '\') regex_prefix+='\\'; toml_prefix+='\\'; toml_regex+='\\\\' ;;
               '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$')
-                toml_prefix+="$char"; toml_regex+='\\'"$char" ;;
-              *) toml_prefix+="$char"; toml_regex+="$char" ;;
+                regex_prefix+='\'"$char"; toml_prefix+="$char"; toml_regex+='\\'"$char" ;;
+              *) regex_prefix+="$char"; toml_prefix+="$char"; toml_regex+="$char" ;;
             esac
           done
           # SemVer core without leading zeros, as validate-published-artifact.yml
           # checks it: v01.2.3 is not a release.
           semver_core='(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
+          # Also handed to git-cliff through its step env: a runner-level
+          # GIT_CLIFF__GIT__TAG_PATTERN or GIT_CLIFF_TAG_PATTERN would
+          # otherwise override the TOML entry below.
+          printf 'tag_pattern=^%s%s$\n' "$regex_prefix" "$semver_core" >> "$GITHUB_OUTPUT"
           {
             printf '%s\n' '[bump]'
             printf 'initial_tag = "%s0.0.0"\n' "$toml_prefix"
@@ -962,7 +994,7 @@ jobs:
           # A checked assignment, not process substitution: a failed Git
           # lookup must fail the step, never read as "no tags" and start a
           # cold-start release.
-          all_tags="$(git tag --list "${PREFIX}*" --sort=-v:refname)"
+          all_tags="$(git tag --list --sort=-v:refname -- "${PREFIX}*")"
           latest_tag=""
           while IFS= read -r candidate_tag; do
             candidate_version="${candidate_tag#"$PREFIX"}"
@@ -992,25 +1024,34 @@ jobs:
           # range carries tag_prefix, so hand it over shell-quoted
           # (strongo/cicd#124). For v and backend/v prefixes it is unchanged.
           printf -v range_arg '%q' "$range"
-          printf 'latest_tag=%s\nprevious_version=%s\nrange=%s\nrange_arg=%s\ncold_start=%s\n' "$latest_tag" "$previous_version" "$range" "$range_arg" "$cold_start" >> "$GITHUB_OUTPUT"
+          printf 'latest_tag=%s\nprevious_version=%s\nrange_arg=%s\ncold_start=%s\n' "$latest_tag" "$previous_version" "$range_arg" "$cold_start" >> "$GITHUB_OUTPUT"
 
       # The action prints the proposed tag (with the configured prefix) to its
       # `content` output; the resolver below converts it to bare SemVer.
       # A breaking change under v0 is a minor bump. We push with plain git so
       # the guard's decision is authoritative and the tag string is unambiguous.
-      # The tag pattern comes from the generated config's [git] tag_pattern,
-      # and the range arrives shell-quoted: the action pastes `args` unquoted
-      # into shell source, so raw caller text must never appear in it
-      # (strongo/cicd#124).
+      # The tag pattern comes from the Prepare step, through env and the
+      # generated config, and the range arrives shell-quoted after `--`: the
+      # action pastes `args` unquoted into shell source, so raw caller text
+      # must never appear in it (strongo/cicd#124). range_arg is one bash
+      # word: printf %q of a ref that passed git check-ref-format and the
+      # anchored SemVer pattern.
       - name: Compute next version from Git history
         id: bump_dry
         if: ${{ github.ref_type != 'tag' }}
         uses: orhun/git-cliff-action@v4.9.1
+        env:
+          # Our pattern must beat any runner-level value: git-cliff reads
+          # GIT_CLIFF__GIT__TAG_PATTERN after the TOML file, and
+          # GIT_CLIFF_TAG_PATTERN stands in for --tag-pattern.
+          GIT_CLIFF_TAG_PATTERN: ${{ steps.cliff_config.outputs.tag_pattern }}
+          GIT_CLIFF__GIT__TAG_PATTERN: ${{ steps.cliff_config.outputs.tag_pattern }}
         with:
           version: v2.13.1
           config: ${{ runner.temp }}/cicd-git-cliff.toml
           args: >-
             --bumped-version
+            --
             ${{ steps.previous_tag.outputs.range_arg }}
 
       # git-cliff-action unpacks its binary into ./git-cliff/ inside the
@@ -1044,7 +1085,7 @@ jobs:
           PREFIX: ${{ inputs.tag_prefix }}
         run: |
           set -euo pipefail
-          git tag -d "${PREFIX}0.0.0" || true
+          git tag -d -- "${PREFIX}0.0.0" || true
 
       # Preserve default_bump for callers that explicitly request a release.
       # previous_version/latest_tag come from the "Resolve previous release
@@ -1307,7 +1348,7 @@ jobs:
             echo "::error::native_build_timeout_seconds must be a positive integer."
             exit 1
           fi
-          if [ "$(git rev-parse "${TAG}^{commit}")" != "$SHA" ]; then
+          if [ "$(git rev-parse --verify "refs/tags/${TAG}^{commit}")" != "$SHA" ]; then
             echo "::error::Native release tag does not point at this exact commit; refusing to publish."
             exit 1
           fi

@@ -34,22 +34,31 @@ var (
 	cliffWorkflows       = []cliffWorkflow{goBumpCliffWorkflow, releaseCliffWorkflow}
 )
 
-// cliffArgs returns the folded `args: >-` scalar of the workflow's
-// "Compute next version from Git history" step, as one line.
-func cliffArgs(t *testing.T, workflow string) string {
+// cliffStep returns the workflow's "Compute next version from Git history"
+// step, up to the next step.
+func cliffStep(t *testing.T, workflow string) string {
 	t.Helper()
 	start := strings.Index(workflow, "name: Compute next version from Git history\n")
 	if start == -1 {
 		t.Fatal("workflow has no \"Compute next version from Git history\" step")
 	}
-	rest := workflow[start:]
+	step := workflow[start:]
+	if end := strings.Index(step, "\n      - "); end != -1 {
+		step = step[:end+1]
+	}
+	return step
+}
+
+// cliffArgs returns the step's folded `args: >-` scalar as one line.
+func cliffArgs(t *testing.T, step string) string {
+	t.Helper()
 	const marker = "          args: >-\n"
-	at := strings.Index(rest, marker)
+	at := strings.Index(step, marker)
 	if at == -1 {
 		t.Fatal("git-cliff step has no folded args")
 	}
 	var parts []string
-	for _, line := range strings.Split(rest[at+len(marker):], "\n") {
+	for _, line := range strings.Split(step[at+len(marker):], "\n") {
 		if !strings.HasPrefix(line, "            ") {
 			break
 		}
@@ -58,35 +67,93 @@ func cliffArgs(t *testing.T, workflow string) string {
 	return strings.Join(parts, " ")
 }
 
+// cliffWith returns one `with:` input of the step.
+func cliffWith(t *testing.T, step, key string) string {
+	t.Helper()
+	for _, line := range strings.Split(step, "\n") {
+		if value, ok := strings.CutPrefix(line, "          "+key+": "); ok {
+			return value
+		}
+	}
+	t.Fatalf("git-cliff step has no %q input", key)
+	return ""
+}
+
+// cliffStepEnv returns the step's `env:` entries, unresolved.
+func cliffStepEnv(step string) map[string]string {
+	env := map[string]string{}
+	const marker = "\n        env:\n"
+	at := strings.Index(step, marker)
+	if at == -1 {
+		return env
+	}
+	for _, line := range strings.Split(step[at+len(marker):], "\n") {
+		if !strings.HasPrefix(line, "          ") || strings.HasPrefix(line, "           ") {
+			break
+		}
+		entry := strings.TrimSpace(line)
+		if strings.HasPrefix(entry, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(entry, ": ")
+		if !ok {
+			break
+		}
+		env[key] = value
+	}
+	return env
+}
+
 var workflowExpression = regexp.MustCompile(`\$\{\{\s*([^}]*?)\s*\}\}`)
 
 // cliffInvocation is what git-cliff would receive in the real job.
 type cliffInvocation struct {
 	argv    []string          // full argument vector after bash parsing
+	env     map[string]string // the git-cliff step's own env, resolved
 	config  string            // generated configuration file
 	outputs map[string]string // steps.previous_tag.outputs (release.yml)
 }
 
+func readGithubOutput(t *testing.T, path string) map[string]string {
+	t.Helper()
+	values := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSpace(readFile(t, path)), "\n") {
+		if key, value, ok := strings.Cut(line, "="); ok {
+			values[key] = value
+		}
+	}
+	return values
+}
+
 // prepareCliff runs the workflow's real steps up to the git-cliff call:
 // "Prepare git-cliff configuration", then (release.yml) "Resolve previous
-// release tag" in repo, then substitutes the `args` expressions and lets bash
-// parse them, exactly as git-cliff-action's `run.sh --config=... ${{ inputs.args }}`
-// line does. An error means the job would fail before git-cliff ran.
+// release tag" in repo, then resolves the git-cliff step's `config`, `env`
+// and `args` expressions and lets bash parse the args, exactly as
+// git-cliff-action's `run.sh --config=... ${{ inputs.args }}` line does. An
+// error means the job would fail before git-cliff ran.
 func prepareCliff(t *testing.T, wf cliffWorkflow, repo, prefix string) (cliffInvocation, error) {
 	t.Helper()
 	runnerTemp := t.TempDir()
+	configOutputFile := filepath.Join(t.TempDir(), "github-output")
+	if err := os.WriteFile(configOutputFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	out, err := runBash(t.TempDir(), wf.runBlock(t, "Prepare git-cliff configuration"), map[string]string{
-		"PREFIX":      prefix,
-		"RUNNER_TEMP": runnerTemp,
+		"PREFIX":        prefix,
+		"RUNNER_TEMP":   runnerTemp,
+		"GITHUB_OUTPUT": configOutputFile,
 	})
 	if err != nil {
 		return cliffInvocation{}, &stepError{step: "Prepare git-cliff configuration", err: err, out: out}
 	}
-	config := filepath.Join(runnerTemp, "cicd-git-cliff.toml")
+	configOutputs := readGithubOutput(t, configOutputFile)
 
 	outputs := map[string]string{}
 	if wf.previousTagStep != "" {
 		outputFile := filepath.Join(t.TempDir(), "github-output")
+		if err := os.WriteFile(outputFile, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 		out, err := runBash(repo, wf.runBlock(t, wf.previousTagStep), map[string]string{
 			"PREFIX":        prefix,
 			"GITHUB_OUTPUT": outputFile,
@@ -94,33 +161,42 @@ func prepareCliff(t *testing.T, wf cliffWorkflow, repo, prefix string) (cliffInv
 		if err != nil {
 			return cliffInvocation{}, &stepError{step: wf.previousTagStep, err: err, out: out}
 		}
-		written, err := os.ReadFile(outputFile)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, line := range strings.Split(strings.TrimSpace(string(written)), "\n") {
-			if key, value, ok := strings.Cut(line, "="); ok {
-				outputs[key] = value
-			}
-		}
+		outputs = readGithubOutput(t, outputFile)
 	}
 
 	var unresolved []string
-	args := workflowExpression.ReplaceAllStringFunc(cliffArgs(t, wf.text(t)), func(expression string) string {
-		name := workflowExpression.FindStringSubmatch(expression)[1]
-		if name == "inputs.tag_prefix" {
-			return prefix
-		}
-		if key, ok := strings.CutPrefix(name, "steps.previous_tag.outputs."); ok {
-			if value, ok := outputs[key]; ok {
-				return value
+	resolve := func(text string) string {
+		return workflowExpression.ReplaceAllStringFunc(text, func(expression string) string {
+			name := workflowExpression.FindStringSubmatch(expression)[1]
+			switch name {
+			case "inputs.tag_prefix":
+				return prefix
+			case "runner.temp":
+				return runnerTemp
 			}
-		}
-		unresolved = append(unresolved, expression)
-		return ""
-	})
+			if key, ok := strings.CutPrefix(name, "steps.previous_tag.outputs."); ok {
+				if value, ok := outputs[key]; ok {
+					return value
+				}
+			}
+			if key, ok := strings.CutPrefix(name, "steps.cliff_config.outputs."); ok {
+				if value, ok := configOutputs[key]; ok {
+					return value
+				}
+			}
+			unresolved = append(unresolved, expression)
+			return ""
+		})
+	}
+	step := cliffStep(t, wf.text(t))
+	config := resolve(cliffWith(t, step, "config"))
+	args := resolve(cliffArgs(t, step))
+	env := map[string]string{}
+	for key, value := range cliffStepEnv(step) {
+		env[key] = resolve(value)
+	}
 	if len(unresolved) > 0 {
-		t.Fatalf("git-cliff args use expressions this test cannot resolve: %v", unresolved)
+		t.Fatalf("git-cliff step uses expressions this test cannot resolve: %v", unresolved)
 	}
 	// git-cliff-action v4.9.1: `run: ${GITHUB_ACTION_PATH}/run.sh --config=${{ inputs.config }} ${{ inputs.args }}`
 	// under bash, which word-splits and globs that line before run.sh (and
@@ -131,21 +207,44 @@ func prepareCliff(t *testing.T, wf cliffWorkflow, repo, prefix string) (cliffInv
 		return cliffInvocation{}, &stepError{step: "Compute next version from Git history (bash parsing args)", err: err, out: out}
 	}
 	argv := strings.Split(strings.TrimSuffix(string(out), "\x00"), "\x00")
-	return cliffInvocation{argv: argv, config: config, outputs: outputs}, nil
+	return cliffInvocation{argv: argv, env: env, config: config, outputs: outputs}, nil
+}
+
+// requireGitCliff skips the test when git-cliff is not installed, unless
+// REQUIRE_GIT_CLIFF is set (CI sets it where the pinned binary is present).
+func requireGitCliff(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git-cliff"); err != nil {
+		if os.Getenv("REQUIRE_GIT_CLIFF") != "" {
+			t.Fatalf("REQUIRE_GIT_CLIFF is set but git-cliff is not on PATH: %v", err)
+		}
+		t.Skip("git-cliff not on PATH; skipping real-binary test")
+	}
 }
 
 // runGitCliff runs the real git-cliff with the invocation's arguments in repo
-// and returns the proposed version.
-func runGitCliff(t *testing.T, repo string, invocation cliffInvocation) string {
+// and returns the proposed version. runnerEnv is the runner's environment;
+// the git-cliff step's own env overrides it, as in GitHub Actions.
+func runGitCliff(t *testing.T, repo string, invocation cliffInvocation, runnerEnv map[string]string) string {
 	t.Helper()
 	cmd := exec.Command("git-cliff", invocation.argv...)
 	cmd.Dir = repo
-	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(entry, "GIT_CLIFF") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null")
+	for _, env := range []map[string]string{runnerEnv, invocation.env} {
+		for key, value := range env {
+			cmd.Env = append(cmd.Env, key+"="+value)
+		}
+	}
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	out, err := cmd.Output()
 	if err != nil {
-		t.Fatalf("git-cliff %q: %v\n%s\nconfig:\n%s", invocation.argv, err, stderr.String(), readFile(t, invocation.config))
+		t.Fatalf("git-cliff %q (step env %q): %v\n%s\nconfig:\n%s", invocation.argv, invocation.env, err, stderr.String(), readFile(t, invocation.config))
 	}
 	return strings.TrimSpace(string(out))
 }
@@ -158,8 +257,9 @@ type stepError struct {
 
 func (e *stepError) Error() string { return e.step + ": " + e.err.Error() + "\n" + string(e.out) }
 
-// effectiveTagPattern is the regex git-cliff matches tags with: the
-// --tag-pattern argument when given, else the configuration's
+// effectiveTagPattern is the regex git-cliff matches tags with, by its own
+// precedence: the --tag-pattern argument or its GIT_CLIFF_TAG_PATTERN
+// variable, else GIT_CLIFF__GIT__TAG_PATTERN, else the configuration's
 // [git] tag_pattern.
 func (c cliffInvocation) effectiveTagPattern(t *testing.T) string {
 	t.Helper()
@@ -168,6 +268,11 @@ func (c cliffInvocation) effectiveTagPattern(t *testing.T) string {
 			return c.argv[i+1]
 		}
 		if value, ok := strings.CutPrefix(arg, "--tag-pattern="); ok {
+			return value
+		}
+	}
+	for _, key := range []string{"GIT_CLIFF_TAG_PATTERN", "GIT_CLIFF__GIT__TAG_PATTERN"} {
+		if value, ok := c.env[key]; ok {
 			return value
 		}
 	}
@@ -188,7 +293,7 @@ func (c cliffInvocation) effectiveTagPattern(t *testing.T) string {
 			return pattern
 		}
 	}
-	t.Fatalf("git-cliff gets no tag pattern: no --tag-pattern argument and no [git] tag_pattern in\n%s", readFile(t, c.config))
+	t.Fatalf("git-cliff gets no tag pattern: no --tag-pattern argument, no pattern variable and no [git] tag_pattern in\n%s", readFile(t, c.config))
 	return ""
 }
 
@@ -229,7 +334,7 @@ func historyRepo(t *testing.T, tagsPerCommit ...[]string) string {
 	for i, tags := range tagsPerCommit {
 		git("commit", "-q", "--allow-empty", "-m", "feat: commit "+strconv.Itoa(i))
 		for _, tag := range tags {
-			git("tag", tag)
+			git("update-ref", "refs/tags/"+tag, "HEAD")
 		}
 	}
 	git("commit", "-q", "--allow-empty", "-m", "feat: head")
@@ -291,30 +396,37 @@ func TestGitCliffTagPatternMatchesOnlyThePrefixAndSemVer(t *testing.T) {
 	}
 }
 
-// A prefix that cannot form a Git tag name (here, one with a newline) must
-// fail configuration instead of writing a broken TOML file.
+// A prefix that cannot form a Git tag name must fail configuration instead
+// of writing a broken TOML file: one with a newline, and one starting with
+// "-", which git check-ref-format accepts but git tag refuses to create (and
+// which Git commands would read as an option).
 func TestGitCliffConfigurationRejectsAnInvalidTagPrefix(t *testing.T) {
 	t.Parallel()
-	for _, wf := range cliffWorkflows {
-		t.Run(wf.name, func(t *testing.T) {
-			t.Parallel()
-			out, err := runBash(t.TempDir(), wf.runBlock(t, "Prepare git-cliff configuration"), map[string]string{
-				"PREFIX":      "v\nfeatures_always_bump_minor = false\n",
-				"RUNNER_TEMP": t.TempDir(),
+	for _, prefix := range []string{"v\nfeatures_always_bump_minor = false\n", "-v"} {
+		for _, wf := range cliffWorkflows {
+			t.Run(wf.name+"/"+strconv.Quote(prefix), func(t *testing.T) {
+				t.Parallel()
+				outputFile := filepath.Join(t.TempDir(), "github-output")
+				out, err := runBash(t.TempDir(), wf.runBlock(t, "Prepare git-cliff configuration"), map[string]string{
+					"PREFIX":        prefix,
+					"RUNNER_TEMP":   t.TempDir(),
+					"GITHUB_OUTPUT": outputFile,
+				})
+				if err == nil {
+					t.Fatalf("configuration accepted tag_prefix %q\n%s", prefix, out)
+				}
+				if !strings.Contains(string(out), "::error title=Invalid tag_prefix::") {
+					t.Fatalf("rejection of tag_prefix %q does not explain itself:\n%s", prefix, out)
+				}
 			})
-			if err == nil {
-				t.Fatalf("configuration accepted a prefix containing a newline\n%s", out)
-			}
-		})
+		}
 	}
 }
 
 // End to end with the real git-cliff (the version both workflows pin), when
 // it is installed. The proposed version must come from the right baseline.
 func TestGitCliffProposesFromTheRightBaselineForAnyPrefix(t *testing.T) {
-	if _, err := exec.LookPath("git-cliff"); err != nil {
-		t.Skip("git-cliff not on PATH; TestGitCliffTagPatternMatchesOnlyThePrefixAndSemVer covers the pattern without it")
-	}
+	requireGitCliff(t)
 	t.Parallel()
 	for _, tc := range []struct {
 		name   string
@@ -339,7 +451,7 @@ func TestGitCliffProposesFromTheRightBaselineForAnyPrefix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := runGitCliff(t, repo, invocation); got != tc.want {
+				if got := runGitCliff(t, repo, invocation, nil); got != tc.want {
 					t.Fatalf("git-cliff proposed %q, want %q\nargv: %q\nconfig:\n%s", got, tc.want, invocation.argv, readFile(t, invocation.config))
 				}
 			})
@@ -386,6 +498,9 @@ func TestGoCIWorkflowBumpIgnoresLeadingZeroTags(t *testing.T) {
 			want: "previous_version=1.0.0\nnew_version=1.1.0\nnew_tag=backend/v1.1.0\nprevious_tag=backend/v1.0.0\n"},
 		{name: "metacharacter prefix is literal", prefix: "tools.v2/v", tagsA: []string{"tools.v2/v1.0.0"}, tagsB: []string{"toolsXv2/v5.0.0"}, proposed: "tools.v2/v1.1.0",
 			want: "previous_version=1.0.0\nnew_version=1.1.0\nnew_tag=tools.v2/v1.1.0\nprevious_tag=tools.v2/v1.0.0\n"},
+		// Prepare refuses this prefix; the lookups still pass it after `--`.
+		{name: "prefix starting with a dash", prefix: "-v", tagsA: []string{"-v1.0.0"}, proposed: "-v1.1.0",
+			want: "previous_version=1.0.0\nnew_version=1.1.0\nnew_tag=-v1.1.0\nprevious_tag=-v1.0.0\n"},
 		{name: "single quote prefix", prefix: "it's/v", tagsA: []string{"it's/v1.0.0"}, proposed: "it's/v1.1.0",
 			want: "previous_version=1.0.0\nnew_version=1.1.0\nnew_tag=it's/v1.1.0\nprevious_tag=it's/v1.0.0\n"},
 		// git sorts v2.05.0 above v1.9.0.
@@ -417,7 +532,7 @@ func TestGoCIWorkflowBumpIgnoresLeadingZeroTags(t *testing.T) {
 			for _, tags := range [][]string{tc.tagsA, tc.tagsB, tc.tagsHEAD} {
 				git("commit", "-q", "--allow-empty", "-m", "feat: x")
 				for _, tag := range tags {
-					git("tag", tag)
+					git("update-ref", "refs/tags/"+tag, "HEAD")
 				}
 			}
 			outputPath := filepath.Join(t.TempDir(), "github_output")
@@ -455,6 +570,8 @@ func TestReleaseWorkflowPreviousTagIgnoresLeadingZeroAndQuotesRange(t *testing.T
 		{name: "leading-zero tag is not the baseline", prefix: "v", tags: []string{"v1.9.0", "v2.05.0"}, wantLatest: "v1.9.0", wantPrevious: "1.9.0"},
 		{name: "a lone leading-zero tag is no release", prefix: "v", tags: []string{"v01.2.3"}, wantLatest: "", wantPrevious: "0.0.0"},
 		{name: "single quote prefix", prefix: "it's/v", tags: []string{"it's/v1.0.0"}, wantLatest: "it's/v1.0.0", wantPrevious: "1.0.0"},
+		// Prepare refuses this prefix; the lookups still pass it after `--`.
+		{name: "prefix starting with a dash", prefix: "-v", tags: []string{"-v1.0.0"}, wantLatest: "-v1.0.0", wantPrevious: "1.0.0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -473,9 +590,6 @@ func TestReleaseWorkflowPreviousTagIgnoresLeadingZeroAndQuotesRange(t *testing.T
 			wantRange := tc.wantLatest + "..HEAD"
 			if tc.wantLatest == "" { // cold start: the synthetic local baseline
 				wantRange = tc.prefix + "0.0.0..HEAD"
-			}
-			if got := githubOutput(t, outputFile, "range"); got != wantRange {
-				t.Fatalf("range = %q, want %q", got, wantRange)
 			}
 			// range_arg is pasted into bash source by git-cliff-action.
 			parsed, err := exec.Command("bash", "-c", "printf '%s' "+githubOutput(t, outputFile, "range_arg")).CombinedOutput()
@@ -540,5 +654,115 @@ func TestReleaseWorkflowPreviousTagFailsWhenGitLookupFails(t *testing.T) {
 	}
 	if written := readFile(t, outputFile); written != "" {
 		t.Fatalf("step wrote %q after a failed tag lookup", written)
+	}
+}
+
+// git-cliff 2.13.1 reads GIT_CLIFF__GIT__TAG_PATTERN after the TOML file,
+// and GIT_CLIFF_TAG_PATTERN stands in for the --tag-pattern flag. A runner
+// that sets either must not change which tags count as releases: the
+// workflow's own pattern has to win, as the old explicit flag did.
+func TestGitCliffIgnoresRunnerTagPatternVariables(t *testing.T) {
+	requireGitCliff(t)
+	t.Parallel()
+	for _, variable := range []string{"GIT_CLIFF__GIT__TAG_PATTERN", "GIT_CLIFF_TAG_PATTERN"} {
+		for _, wf := range cliffWorkflows {
+			t.Run(wf.name+"/"+variable, func(t *testing.T) {
+				t.Parallel()
+				repo := historyRepo(t, []string{"v1.2.0"})
+				invocation, err := prepareCliff(t, wf, repo, "v")
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := runGitCliff(t, repo, invocation, map[string]string{variable: "^no-release-matches-this$"}); got != "v1.3.0" {
+					t.Fatalf("with runner %s set, git-cliff proposed %q, want v1.3.0\nstep env: %q", variable, got, invocation.env)
+				}
+			})
+		}
+	}
+}
+
+// strongo/cicd#124: a pushed release tag must be tag_prefix followed by SemVer
+// without leading zeros (a pre-release or build suffix is fine), checked
+// before anything is built, dispatched or published.
+func TestReleaseWorkflowRequiresASemVerPushedTag(t *testing.T) {
+	t.Parallel()
+	script := releaseWorkflowRunBlock(t, "Require a SemVer release tag")
+	for _, tc := range []struct {
+		tag, prefix string
+		ok          bool
+	}{
+		{tag: "v1.2.3", prefix: "v", ok: true},
+		{tag: "v0.0.1", prefix: "v", ok: true},
+		{tag: "v10.20.30", prefix: "v", ok: true},
+		{tag: "v1.2.3-rc.1", prefix: "v", ok: true},
+		{tag: "v1.2.3+build.5", prefix: "v", ok: true},
+		{tag: "backend/v1.2.3", prefix: "backend/v", ok: true},
+		{tag: "v01.2.3", prefix: "v"},
+		{tag: "v1.02.3", prefix: "v"},
+		{tag: "v1.2.03", prefix: "v"},
+		{tag: "v01.2.3-rc.1", prefix: "v"},
+		{tag: "backend/v01.2.3", prefix: "backend/v"},
+		{tag: "v1.2", prefix: "v"},
+		{tag: "release-1", prefix: "v"},
+		{tag: "backend/v1.2.3", prefix: "v"},
+	} {
+		t.Run(tc.prefix+" "+tc.tag, func(t *testing.T) {
+			t.Parallel()
+			out, err := runBash(t.TempDir(), script, map[string]string{"TAG": tc.tag, "PREFIX": tc.prefix})
+			if tc.ok && err != nil {
+				t.Fatalf("release tag %q rejected: %v\n%s", tc.tag, err, out)
+			}
+			if !tc.ok && err == nil {
+				t.Fatalf("release tag %q accepted with tag_prefix %q\n%s", tc.tag, tc.prefix, out)
+			}
+		})
+	}
+}
+
+// The pushed-tag check must run on every tag release, in the release job,
+// before native-build dispatch and GoReleaser.
+func TestReleaseWorkflowChecksPushedTagBeforeDispatchAndPublication(t *testing.T) {
+	t.Parallel()
+	workflow := readReleaseWorkflow(t)
+	jobStart := strings.Index(workflow, "\n  release:\n")
+	jobEnd := strings.Index(workflow, "\n  macos_verify_and_promote:\n")
+	if jobStart == -1 || jobEnd == -1 {
+		t.Fatal("release.yml has no release job")
+	}
+	job := workflow[jobStart:jobEnd]
+	check := strings.Index(job, "      - name: Require a SemVer release tag\n")
+	if check == -1 {
+		t.Fatal("release job has no \"Require a SemVer release tag\" step")
+	}
+	if !strings.HasPrefix(job[check:], "      - name: Require a SemVer release tag\n        if: ${{ github.ref_type == 'tag' }}\n") {
+		t.Fatalf("pushed-tag check must run on every tag release:\n%s", job[check:check+200])
+	}
+	for _, later := range []string{"      - name: Require native release builds at the exact tag\n", "      - name: Run GoReleaser\n"} {
+		at := strings.Index(job, later)
+		if at == -1 {
+			t.Fatalf("release job has no %q step", strings.TrimSpace(later))
+		}
+		if at < check {
+			t.Errorf("%q runs before the pushed-tag check", strings.TrimSpace(later))
+		}
+	}
+}
+
+// Prepare refuses a "-" prefix, but tag lookups and deletions still pass the
+// name after `--` so no tag can be read as a Git option. The resolver cases
+// above cover the lookups; this covers the deletion, whose failure `|| true`
+// would otherwise hide.
+func TestReleaseWorkflowRemovesSyntheticTagWithADashName(t *testing.T) {
+	t.Parallel()
+	repo := tagRepo(t, "-v0.0.0")
+	if out, err := runBash(repo, releaseWorkflowRunBlock(t, "Remove synthetic cold-start baseline tag"), map[string]string{"PREFIX": "-v"}); err != nil {
+		t.Fatalf("remove step failed: %v\n%s", err, out)
+	}
+	out, err := exec.Command("git", "-C", repo, "tag", "--list").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git tag --list: %v\n%s", err, out)
+	}
+	if got := strings.TrimSpace(string(out)); got != "" {
+		t.Fatalf("synthetic tag survived removal: %q", got)
 	}
 }

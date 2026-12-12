@@ -332,6 +332,23 @@ jobs:
           fallback_version="$major.$minor.$((patch + 1))"
           test "$fallback_version" = '0.1.4'
 
+      # The workflow tests that drive the real git-cliff skip without it.
+      # git-cliff-action left the pinned binary in $RUNNER_TEMP/git-cliff/bin,
+      # so run them here, where skipping is a failure (strongo/cicd#124).
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run the real-git-cliff workflow tests
+        shell: bash
+        env:
+          REQUIRE_GIT_CLIFF: '1'
+        run: |
+          set -euo pipefail
+          export PATH="${RUNNER_TEMP}/git-cliff/bin:${PATH}"
+          test "$(git-cliff --version)" = 'git-cliff 2.13.1'
+          go test -count=1 -run 'TestGitCliff|RealGitCliff' .
+
   strongo_workflow:
     # The reusable workflow statically declares contents: write for its
     # version-bump job, even when bumping is disabled at runtime.
