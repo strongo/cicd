@@ -23,13 +23,16 @@ func TestGoCIWorkflowBumpPublishesNothingForAReRunOfOlderOrReleasedCode(t *testi
 		head     string // commit to check out: "a", "b" or "c"
 		tagB     bool   // whether commit b carries backend/v0.1.0
 		proposed string // git-cliff's bumped version
-		want     string // new_tag output, "" when nothing is published
+		want     string // the whole GITHUB_OUTPUT; "" when nothing is published
 	}{
 		{name: "older commit re-run after a newer release", head: "a", tagB: true, proposed: "backend/v0.1.1", want: ""},
 		{name: "released commit re-run", head: "b", tagB: true, proposed: "backend/v0.1.1", want: ""},
-		{name: "new commit on top of the release", head: "c", tagB: true, proposed: "backend/v0.2.0", want: "backend/v0.2.0"},
-		{name: "new commit on top of the release, default bump", head: "c", tagB: true, proposed: "backend/v0.1.0", want: "backend/v0.1.1"},
-		{name: "first release", head: "a", tagB: false, proposed: "backend/v0.0.0", want: "backend/v0.0.1"},
+		{name: "new commit on top of the release", head: "c", tagB: true, proposed: "backend/v0.2.0",
+			want: "previous_version=0.1.0\nnew_version=0.2.0\nnew_tag=backend/v0.2.0\nprevious_tag=backend/v0.1.0\n"},
+		{name: "new commit on top of the release, default bump", head: "c", tagB: true, proposed: "backend/v0.1.0",
+			want: "previous_version=0.1.0\nnew_version=0.1.1\nnew_tag=backend/v0.1.1\nprevious_tag=backend/v0.1.0\n"},
+		{name: "first release", head: "a", tagB: false, proposed: "backend/v0.0.0",
+			want: "previous_version=0.0.0\nnew_version=0.0.1\nnew_tag=backend/v0.0.1\nprevious_tag=\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -76,16 +79,36 @@ func TestGoCIWorkflowBumpPublishesNothingForAReRunOfOlderOrReleasedCode(t *testi
 			if err != nil {
 				t.Fatal(err)
 			}
-			got := ""
-			for _, line := range strings.Split(string(written), "\n") {
-				if value, ok := strings.CutPrefix(line, "new_tag="); ok {
-					got = value
-				}
-			}
-			if got != tc.want {
-				t.Fatalf("new_tag = %q, want %q\noutput file:\n%s\nlog:\n%s", got, tc.want, written, out)
+			if string(written) != tc.want {
+				t.Fatalf("GITHUB_OUTPUT = %q, want %q\nlog:\n%s", written, tc.want, out)
 			}
 		})
+	}
+}
+
+// A Git lookup that fails must fail the step. Read through process
+// substitution, a failed `git tag` used to look like "no tags" and produced a
+// first release.
+func TestGoCIWorkflowBumpFailsWhenGitLookupFails(t *testing.T) {
+	t.Parallel()
+	script := goCIWorkflowRunBlock(t, "Resolve configured default bump")
+	outputPath := filepath.Join(t.TempDir(), "github_output")
+	if err := os.WriteFile(outputPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notARepository := t.TempDir()
+	out, err := runBash(notARepository, script, map[string]string{
+		"PROPOSED_VERSION":        "v0.0.0",
+		"PREFIX":                  "v",
+		"DEFAULT_BUMP":            "patch",
+		"GITHUB_OUTPUT":           outputPath,
+		"GIT_CEILING_DIRECTORIES": filepath.Dir(notARepository),
+	})
+	if err == nil {
+		t.Fatalf("resolver succeeded outside a Git repository\n%s", out)
+	}
+	if written, _ := os.ReadFile(outputPath); len(written) != 0 {
+		t.Fatalf("resolver wrote %q after a failed Git lookup", written)
 	}
 }
 

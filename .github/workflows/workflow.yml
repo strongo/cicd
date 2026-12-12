@@ -1632,6 +1632,14 @@ jobs:
            (needs.go_lint.result == 'skipped' && needs.validation_reuse.outputs.reuse_valid == 'true' && ((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') == '"ubuntu-latest"')) }}
     runs-on: ${{ fromJSON((github.event.repository.private && vars.CI_RUNS_ON) || '"ubuntu-latest"') }}
     needs: [ validation_reuse, go_test_build, go_lint ]
+    # One publisher per repository and tag prefix at a time, from checkout to
+    # push (strongo/cicd#122). Without it, two overlapping main runs fetch the
+    # same tags and each pushes its own next version, so the older commit can
+    # be tagged after the newer one. A newer pending run replaces an older
+    # pending one, which is fine: the newer commit includes the older.
+    concurrency:
+      group: strongo-cicd-go-bump-${{ github.repository }}-${{ inputs.tag_prefix }}
+      cancel-in-progress: false
     permissions:
       contents: write
 
@@ -1715,6 +1723,10 @@ jobs:
             [ "$candidate" != "$baseline" ] &&
               [ "$(printf '%s\n%s\n' "$baseline" "$candidate" | sort -V | tail -n 1)" = "$candidate" ]
           }
+          # Checked assignments, not process substitution: a failed Git lookup
+          # must fail the step, never read as "no tags".
+          all_tags="$(git tag --list "${PREFIX}*" --sort=-v:refname)"
+          head_tags="$(git tag --points-at HEAD --list "${PREFIX}*")"
           latest_tag=""
           while IFS= read -r candidate_tag; do
             candidate_version="${candidate_tag#"$PREFIX"}"
@@ -1722,7 +1734,7 @@ jobs:
               latest_tag="$candidate_tag"
               break
             fi
-          done < <(git tag --list "${PREFIX}*" --sort=-v:refname)
+          done <<< "$all_tags"
           previous_version="${latest_tag#"$PREFIX"}"
           if [ -z "$latest_tag" ] || ! [[ "$previous_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             previous_version="0.0.0"
@@ -1738,10 +1750,21 @@ jobs:
               echo "::notice title=Already released::HEAD is already tagged ${head_tag}; publishing no new tag."
               exit 0
             fi
-          done < <(git tag --points-at HEAD --list "${PREFIX}*")
-          if [ -n "$latest_tag" ] && ! git merge-base --is-ancestor "$latest_tag" HEAD; then
-            echo "::warning title=Newer release exists::${latest_tag} is not an ancestor of HEAD (a re-run of an older commit, or a newer commit released first); publishing no tag."
-            exit 0
+          done <<< "$head_tags"
+          if [ -n "$latest_tag" ]; then
+            ancestor_status=0
+            git merge-base --is-ancestor "$latest_tag" HEAD || ancestor_status=$?
+            case "$ancestor_status" in
+              0) ;;
+              1)
+                echo "::warning title=Newer release exists::${latest_tag} is not an ancestor of HEAD (a re-run of an older commit, or a newer commit released first); publishing no tag."
+                exit 0
+                ;;
+              *)
+                echo "::error::git merge-base failed with status ${ancestor_status}; refusing to guess the release baseline."
+                exit 1
+                ;;
+            esac
           fi
           proposed_tag="$(printf '%s' "$PROPOSED_VERSION" | tr -d '\r\n')"
           next_version="${proposed_tag#"$PREFIX"}"
