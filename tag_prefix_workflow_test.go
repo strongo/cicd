@@ -123,8 +123,9 @@ func prepareCliff(t *testing.T, wf cliffWorkflow, repo, prefix string) (cliffInv
 		t.Fatalf("git-cliff args use expressions this test cannot resolve: %v", unresolved)
 	}
 	// git-cliff-action v4.9.1: `run: ${GITHUB_ACTION_PATH}/run.sh --config=${{ inputs.config }} ${{ inputs.args }}`
-	// under bash; run.sh sets noglob and forwards "$@" to git-cliff.
-	program := "set -o noglob\nprintf '%s\\0' --config=" + config + " " + args
+	// under bash, which word-splits and globs that line before run.sh (and
+	// its noglob) runs; run.sh forwards "$@" to git-cliff.
+	program := "printf '%s\\0' --config=" + config + " " + args
 	out, err = exec.Command("bash", "-c", program).CombinedOutput()
 	if err != nil {
 		return cliffInvocation{}, &stepError{step: "Compute next version from Git history (bash parsing args)", err: err, out: out}
