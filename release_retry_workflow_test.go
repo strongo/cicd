@@ -220,6 +220,17 @@ elif sys.argv[1:] not in [["tag","v0.136.1"],["push","origin","refs/tags/v0.136.
         self.assertEqual(result.returncode,0,result.stderr)
         self.assertEqual(output,"tag="+TAG+"\n")
 
+    # strongo/cicd#124: v01.2.3 is not SemVer, so it is never a release tag.
+    def test_leading_zero_head_tag_is_not_a_release(self):
+        result,output=self.run_case(runs=[],head_tags=["v01.2.3"])
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(output,"")
+
+    def test_leading_zero_newer_tag_does_not_block_recovery(self):
+        result,output=self.run_case(tags=[TAG,"v0136.1.0","v0.0136.0"])
+        self.assertEqual(result.returncode,0,result.stderr)
+        self.assertEqual(output,"tag="+TAG+"\n")
+
     def test_recovered_tag_step_rechecks_sha(self):
         result,output,calls=self.run_tag(True,mismatch=True)
         self.assertNotEqual(result.returncode,0)

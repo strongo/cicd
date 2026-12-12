@@ -111,14 +111,3 @@ func TestGoCIWorkflowBumpFailsWhenGitLookupFails(t *testing.T) {
 		t.Fatalf("resolver wrote %q after a failed Git lookup", written)
 	}
 }
-
-// git-cliff-action pastes `args` into shell source unquoted, so an unquoted
-// `\.` reaches git-cliff as a wildcard `.`. The pattern must stay quoted, with
-// literal separators that survive the shell either way.
-func TestGoCIWorkflowGitCliffTagPatternIsShellQuoted(t *testing.T) {
-	t.Parallel()
-	want := `--tag-pattern '^${{ inputs.tag_prefix }}[0-9]+[.][0-9]+[.][0-9]+$'`
-	if !strings.Contains(readGoCIWorkflow(t), want) {
-		t.Fatalf("workflow.yml must pass git-cliff %s", want)
-	}
-}

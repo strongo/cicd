@@ -413,8 +413,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		// The range must now point at a synthetic "v0.0.0..HEAD" baseline
 		// (not empty) so git-cliff computes a real bump instead of falling
 		// back to initial_tag.
-		if got := githubOutput(t, outputFile, "range"); got != "v0.0.0..HEAD" {
-			t.Fatalf("range = %q, want v0.0.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "v0.0.0..HEAD" {
+			t.Fatalf("range_arg = %q, want v0.0.0..HEAD", got)
 		}
 		// The synthetic tag must actually exist...
 		tagCmd := exec.Command("git", "rev-parse", "-q", "--verify", "refs/tags/v0.0.0")
@@ -443,8 +443,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		if err != nil {
 			t.Fatalf("resolve previous release tag: %v\n%s", err, output)
 		}
-		if got := githubOutput(t, outputFile, "range"); got != "backend/v0.0.0..HEAD" {
-			t.Fatalf("range = %q, want backend/v0.0.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "backend/v0.0.0..HEAD" {
+			t.Fatalf("range_arg = %q, want backend/v0.0.0..HEAD", got)
 		}
 		tagCmd := exec.Command("git", "rev-parse", "-q", "--verify", "refs/tags/backend/v0.0.0")
 		tagCmd.Dir = repository
@@ -470,8 +470,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		if got := githubOutput(t, outputFile, "previous_version"); got != "0.10.0" {
 			t.Fatalf("previous_version = %q, want 0.10.0", got)
 		}
-		if got := githubOutput(t, outputFile, "range"); got != "v0.10.0..HEAD" {
-			t.Fatalf("range = %q, want v0.10.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "v0.10.0..HEAD" {
+			t.Fatalf("range_arg = %q, want v0.10.0..HEAD", got)
 		}
 		// An already-tagged repo must never take the cold-start path.
 		if got := githubOutput(t, outputFile, "cold_start"); got != "false" {
@@ -507,8 +507,8 @@ func TestReleaseWorkflowResolvesPreviousReleaseTag(t *testing.T) {
 		if got := githubOutput(t, outputFile, "latest_tag"); got != "backend/v0.5.0" {
 			t.Fatalf("latest_tag = %q, want backend/v0.5.0", got)
 		}
-		if got := githubOutput(t, outputFile, "range"); got != "backend/v0.5.0..HEAD" {
-			t.Fatalf("range = %q, want backend/v0.5.0..HEAD", got)
+		if got := githubOutput(t, outputFile, "range_arg"); got != "backend/v0.5.0..HEAD" {
+			t.Fatalf("range_arg = %q, want backend/v0.5.0..HEAD", got)
 		}
 	})
 }
@@ -1514,24 +1514,10 @@ exit 1
 // not fail the build over a tool this suite does not otherwise depend on --
 // the other tests in this file cover the same shell contracts without it.
 func TestReleaseWorkflowResolvesVersionAgainstRealGitCliff(t *testing.T) {
-	if _, err := exec.LookPath("git-cliff"); err != nil {
-		t.Skip("git-cliff not on PATH; skipping real-binary version-resolution test")
-	}
+	requireGitCliff(t)
 
-	previousTagScript := releaseWorkflowRunBlock(t, "Resolve previous release tag")
 	removeSyntheticTagScript := releaseWorkflowRunBlock(t, "Remove synthetic cold-start baseline tag")
 	resolvedBumpScript := releaseWorkflowRunBlock(t, "Resolve configured default bump")
-
-	cliffConfig := filepath.Join(t.TempDir(), "cicd-git-cliff.toml")
-	if err := os.WriteFile(cliffConfig, []byte(`[bump]
-initial_tag = "v0.0.0"
-features_always_bump_minor = true
-breaking_always_bump_major = false
-[git]
-commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = true }]
-`), 0o644); err != nil {
-		t.Fatal(err)
-	}
 
 	repoWithCommits := func(t *testing.T, messages []string, tagAfterFirstCommit string) string {
 		t.Helper()
@@ -1554,28 +1540,6 @@ commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = tr
 			}
 		}
 		return dir
-	}
-
-	// bumpedVersion reproduces "Compute next version from Git history"
-	// exactly: same git-cliff version's binary, same --tag-pattern built
-	// from PREFIX, same explicit range this step now always supplies.
-	bumpedVersion := func(t *testing.T, repo, prefix, rng string) string {
-		t.Helper()
-		args := []string{"--config", cliffConfig, "--bumped-version", "--tag-pattern", "^" + prefix + `[0-9]+\.[0-9]+\.[0-9]+$`}
-		if rng != "" {
-			args = append(args, rng)
-		}
-		cmd := exec.Command("git-cliff", args...)
-		cmd.Dir = repo
-		output, err := cmd.Output()
-		if err != nil {
-			var stderr []byte
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				stderr = exitErr.Stderr
-			}
-			t.Fatalf("git-cliff: %v\n%s", err, stderr)
-		}
-		return strings.TrimSpace(string(output))
 	}
 
 	for _, tc := range []struct {
@@ -1622,24 +1586,22 @@ commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = tr
 		t.Run(tc.name, func(t *testing.T) {
 			repo := repoWithCommits(t, tc.messages, tc.tag)
 
-			previousTagOutput := filepath.Join(t.TempDir(), "github-output")
-			output, err := runBash(repo, previousTagScript, map[string]string{
-				"PREFIX":        "v",
-				"GITHUB_OUTPUT": previousTagOutput,
-			})
+			// The workflow's own "Prepare git-cliff configuration" and
+			// "Resolve previous release tag" steps, then git-cliff with the
+			// argument vector the action's args produce.
+			invocation, err := prepareCliff(t, releaseCliffWorkflow, repo, "v")
 			if err != nil {
-				t.Fatalf("resolve previous release tag: %v\n%s", err, output)
+				t.Fatal(err)
 			}
-			latestTag := githubOutput(t, previousTagOutput, "latest_tag")
-			previousVersion := githubOutput(t, previousTagOutput, "previous_version")
-			rng := githubOutput(t, previousTagOutput, "range")
-			coldStart := githubOutput(t, previousTagOutput, "cold_start")
+			latestTag := invocation.outputs["latest_tag"]
+			previousVersion := invocation.outputs["previous_version"]
+			coldStart := invocation.outputs["cold_start"]
 			if coldStart != tc.wantColdStart {
 				t.Fatalf("cold_start = %q, want %q", coldStart, tc.wantColdStart)
 			}
 
-			proposed := bumpedVersion(t, repo, "v", rng)
-			t.Logf("resolved version for %q: %s (range=%q)", tc.name, proposed, rng)
+			proposed := runGitCliff(t, repo, invocation, nil)
+			t.Logf("resolved version for %q: %s (argv=%q)", tc.name, proposed, invocation.argv)
 
 			if output, err := runBash(repo, removeSyntheticTagScript, map[string]string{"PREFIX": "v"}); err != nil {
 				t.Fatalf("remove synthetic cold-start baseline tag: %v\n%s", err, output)
@@ -1649,7 +1611,7 @@ commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = tr
 			if err := os.WriteFile(resolvedBumpOutput, nil, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			output, err = runBash(repo, resolvedBumpScript, map[string]string{
+			output, err := runBash(repo, resolvedBumpScript, map[string]string{
 				"PROPOSED_VERSION": proposed,
 				"PREFIX":           "v",
 				"DEFAULT_BUMP":     "false",

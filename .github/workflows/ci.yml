@@ -72,6 +72,9 @@ jobs:
           make_fixture v0-breaking 'feat!: change public API'
           make_fixture docs-only 'docs(cli): explain calculation'
           make_fixture prefixed-first 'fix: initial release' ''
+          # Not SemVer, so not a release: only the config's tag_pattern keeps
+          # git-cliff from reading it as one (strongo/cicd#124).
+          git -C "$fixture_root/prefixed-first" tag backend/v09.0.0 HEAD~1
           make_fixture shallow-source 'fix: release after a shallow checkout'
 
           # A real (non-squash) merge commit, shaped like the GitHub "Merge
@@ -127,12 +130,15 @@ jobs:
             'commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = true }]' \
             > "${RUNNER_TEMP}/cicd-git-cliff.toml"
 
+          # The shared workflows pass the tag pattern in the config, never in
+          # args (strongo/cicd#124); this fixture proves the action honours it.
           printf '%s\n' \
             '[bump]' \
             'initial_tag = "backend/v0.0.0"' \
             'features_always_bump_minor = true' \
             'breaking_always_bump_major = false' \
             '[git]' \
+            'tag_pattern = "^backend/v(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$"' \
             'commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = true }]' \
             > "${RUNNER_TEMP}/cicd-git-cliff-prefixed.toml"
 
@@ -268,7 +274,6 @@ jobs:
           args: >-
             --repository ${{ runner.temp }}/release-calculator-fixtures/prefixed-first
             --bumped-version
-            --tag-pattern ^backend/v[0-9]+\.[0-9]+\.[0-9]+$
 
       # git-cliff-action unpacks its binary into ./git-cliff/ inside the
       # caller's checkout and never removes it. Any later step that inspects
@@ -326,6 +331,23 @@ jobs:
           IFS=. read -r major minor patch <<< "$previous_version"
           fallback_version="$major.$minor.$((patch + 1))"
           test "$fallback_version" = '0.1.4'
+
+      # The workflow tests that drive the real git-cliff skip without it.
+      # git-cliff-action left the pinned binary in $RUNNER_TEMP/git-cliff/bin,
+      # so run them here, where skipping is a failure (strongo/cicd#124).
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Run the real-git-cliff workflow tests
+        shell: bash
+        env:
+          REQUIRE_GIT_CLIFF: '1'
+        run: |
+          set -euo pipefail
+          export PATH="${RUNNER_TEMP}/git-cliff/bin:${PATH}"
+          test "$(git-cliff --version)" = 'git-cliff 2.13.1'
+          go test -count=1 -run 'TestGitCliff|RealGitCliff' .
 
   strongo_workflow:
     # The reusable workflow statically declares contents: write for its
