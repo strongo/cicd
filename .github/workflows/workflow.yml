@@ -1683,7 +1683,7 @@ jobs:
           config: ${{ runner.temp }}/cicd-git-cliff.toml
           args: >-
             --bumped-version
-            --tag-pattern ^${{ inputs.tag_prefix }}[0-9]+\.[0-9]+\.[0-9]+$
+            --tag-pattern '^${{ inputs.tag_prefix }}[0-9]+[.][0-9]+[.][0-9]+$'
 
       # git-cliff-action unpacks its binary into ./git-cliff/ inside the
       # caller's checkout and never removes it. Any later step that inspects
@@ -1727,6 +1727,21 @@ jobs:
           if [ -z "$latest_tag" ] || ! [[ "$previous_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             previous_version="0.0.0"
             latest_tag=""
+          fi
+          # A re-run of an older main run checks out that run's commit while
+          # the fetched tags are current (strongo/cicd#122). Publish nothing
+          # when this commit already carries a release, or when the newest
+          # release is not built on it: tagging it would give older code a
+          # newer version, or one commit two versions.
+          while IFS= read -r head_tag; do
+            if [[ "${head_tag#"$PREFIX"}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::notice title=Already released::HEAD is already tagged ${head_tag}; publishing no new tag."
+              exit 0
+            fi
+          done < <(git tag --points-at HEAD --list "${PREFIX}*")
+          if [ -n "$latest_tag" ] && ! git merge-base --is-ancestor "$latest_tag" HEAD; then
+            echo "::warning title=Newer release exists::${latest_tag} is not an ancestor of HEAD (a re-run of an older commit, or a newer commit released first); publishing no tag."
+            exit 0
           fi
           proposed_tag="$(printf '%s' "$PROPOSED_VERSION" | tr -d '\r\n')"
           next_version="${proposed_tag#"$PREFIX"}"
