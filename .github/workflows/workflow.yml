@@ -1635,11 +1635,14 @@ jobs:
     # One publisher per repository and tag prefix at a time, from checkout to
     # push (strongo/cicd#122). Without it, two overlapping main runs fetch the
     # same tags and each pushes its own next version, so the older commit can
-    # be tagged after the newer one. A newer pending run replaces an older
-    # pending one, which is fine: the newer commit includes the older.
+    # be tagged after the newer one. queue: max keeps every waiting publisher
+    # instead of letting the latest arrival replace the pending one: a re-run
+    # of an old commit must not knock out a newer commit's pending release.
+    # Each waiting run then re-checks the fresh tags and skips if superseded.
     concurrency:
       group: strongo-cicd-go-bump-${{ github.repository }}-${{ inputs.tag_prefix }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: write
 
