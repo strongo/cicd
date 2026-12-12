@@ -509,3 +509,35 @@ func TestReleaseWorkflowBumpRejectsLeadingZeroProposal(t *testing.T) {
 		t.Fatalf("resolver published %q for the non-SemVer proposal v01.1.0", written)
 	}
 }
+
+// A failed tag lookup in "Resolve previous release tag" must fail the step.
+// Read through process substitution, it looked like "no tags" and started a
+// cold-start first release beside the real ones (the go_bump twin of this was
+// fixed in strongo/cicd#123).
+func TestReleaseWorkflowPreviousTagFailsWhenGitLookupFails(t *testing.T) {
+	t.Parallel()
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	wrapper := "#!/bin/sh\nif [ \"$1\" = tag ] && [ \"$2\" = --list ]; then echo 'fatal: simulated lookup failure' >&2; exit 128; fi\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(wrapper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outputFile := filepath.Join(t.TempDir(), "github-output")
+	if err := os.WriteFile(outputFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err := runBash(tagRepo(t, "v1.0.0"), releaseWorkflowRunBlock(t, "Resolve previous release tag"), map[string]string{
+		"PATH":          bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"PREFIX":        "v",
+		"GITHUB_OUTPUT": outputFile,
+	})
+	if err == nil {
+		t.Fatalf("step succeeded although the tag lookup failed\n%s", out)
+	}
+	if written := readFile(t, outputFile); written != "" {
+		t.Fatalf("step wrote %q after a failed tag lookup", written)
+	}
+}

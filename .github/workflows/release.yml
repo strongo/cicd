@@ -959,6 +959,10 @@ jobs:
           # SemVer core without leading zeros (strongo/cicd#124): v01.2.3 is
           # not a release baseline.
           semver_core='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          # A checked assignment, not process substitution: a failed Git
+          # lookup must fail the step, never read as "no tags" and start a
+          # cold-start release.
+          all_tags="$(git tag --list "${PREFIX}*" --sort=-v:refname)"
           latest_tag=""
           while IFS= read -r candidate_tag; do
             candidate_version="${candidate_tag#"$PREFIX"}"
@@ -966,7 +970,7 @@ jobs:
               latest_tag="$candidate_tag"
               break
             fi
-          done < <(git tag --list "${PREFIX}*" --sort=-v:refname)
+          done <<< "$all_tags"
           previous_version="${latest_tag#"$PREFIX"}"
           if [ -z "$latest_tag" ] || ! [[ "$previous_version" =~ $semver_core ]]; then
             previous_version="0.0.0"
