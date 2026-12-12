@@ -854,13 +854,40 @@ jobs:
         env:
           PREFIX: ${{ inputs.tag_prefix }}
         run: |
+          set -euo pipefail
+          # tag_prefix is caller text (strongo/cicd#124). It reaches this
+          # step only through env, and git-cliff gets its tag pattern from
+          # this file, never from the action's `args`, which the action
+          # pastes unquoted into shell source. Escape it here for the regex
+          # and for the TOML strings it lands in.
+          if ! git check-ref-format "refs/tags/${PREFIX}0.0.0"; then
+            echo "::error title=Invalid tag_prefix::tag_prefix followed by a version must be a valid Git tag name."
+            exit 1
+          fi
+          toml_prefix=""
+          toml_regex=""
+          for ((i = 0; i < ${#PREFIX}; i++)); do
+            char="${PREFIX:i:1}"
+            case "$char" in
+              '"') toml_prefix+='\"'; toml_regex+='\"' ;;
+              '\') toml_prefix+='\\'; toml_regex+='\\\\' ;;
+              '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$')
+                toml_prefix+="$char"; toml_regex+='\\'"$char" ;;
+              *) toml_prefix+="$char"; toml_regex+="$char" ;;
+            esac
+          done
+          # SemVer core without leading zeros, as validate-published-artifact.yml
+          # checks it: v01.2.3 is not a release.
+          semver_core='(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)'
           {
             printf '%s\n' '[bump]'
-            printf 'initial_tag = "%s0.0.0"\n' "$PREFIX"
+            printf 'initial_tag = "%s0.0.0"\n' "$toml_prefix"
             printf '%s\n' \
               'features_always_bump_minor = true' \
               'breaking_always_bump_major = false' \
-              '[git]' \
+              '[git]'
+            printf 'tag_pattern = "^%s%s$"\n' "$toml_regex" "$semver_core"
+            printf '%s\n' \
               'commit_parsers = [{ message = "^(chore|ci|docs|refactor)(\\(.+\\))?:", skip = true }]'
           } > "${RUNNER_TEMP}/cicd-git-cliff.toml"
 
@@ -929,16 +956,19 @@ jobs:
           PREFIX: ${{ inputs.tag_prefix }}
         run: |
           set -euo pipefail
+          # SemVer core without leading zeros (strongo/cicd#124): v01.2.3 is
+          # not a release baseline.
+          semver_core='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           latest_tag=""
           while IFS= read -r candidate_tag; do
             candidate_version="${candidate_tag#"$PREFIX"}"
-            if [[ "$candidate_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [[ "$candidate_version" =~ $semver_core ]]; then
               latest_tag="$candidate_tag"
               break
             fi
           done < <(git tag --list "${PREFIX}*" --sort=-v:refname)
           previous_version="${latest_tag#"$PREFIX"}"
-          if [ -z "$latest_tag" ] || ! [[ "$previous_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [ -z "$latest_tag" ] || ! [[ "$previous_version" =~ $semver_core ]]; then
             previous_version="0.0.0"
             latest_tag=""
           fi
@@ -954,12 +984,20 @@ jobs:
             git tag "$synthetic_tag" "$orphan_commit"
             range="${synthetic_tag}..HEAD"
           fi
-          printf 'latest_tag=%s\nprevious_version=%s\nrange=%s\ncold_start=%s\n' "$latest_tag" "$previous_version" "$range" "$cold_start" >> "$GITHUB_OUTPUT"
+          # git-cliff-action pastes `args` unquoted into shell source, and the
+          # range carries tag_prefix, so hand it over shell-quoted
+          # (strongo/cicd#124). For v and backend/v prefixes it is unchanged.
+          printf -v range_arg '%q' "$range"
+          printf 'latest_tag=%s\nprevious_version=%s\nrange=%s\nrange_arg=%s\ncold_start=%s\n' "$latest_tag" "$previous_version" "$range" "$range_arg" "$cold_start" >> "$GITHUB_OUTPUT"
 
       # The action prints the proposed tag (with the configured prefix) to its
       # `content` output; the resolver below converts it to bare SemVer.
       # A breaking change under v0 is a minor bump. We push with plain git so
       # the guard's decision is authoritative and the tag string is unambiguous.
+      # The tag pattern comes from the generated config's [git] tag_pattern,
+      # and the range arrives shell-quoted: the action pastes `args` unquoted
+      # into shell source, so raw caller text must never appear in it
+      # (strongo/cicd#124).
       - name: Compute next version from Git history
         id: bump_dry
         if: ${{ github.ref_type != 'tag' }}
@@ -969,8 +1007,7 @@ jobs:
           config: ${{ runner.temp }}/cicd-git-cliff.toml
           args: >-
             --bumped-version
-            --tag-pattern ^${{ inputs.tag_prefix }}[0-9]+\.[0-9]+\.[0-9]+$
-            ${{ steps.previous_tag.outputs.range }}
+            ${{ steps.previous_tag.outputs.range_arg }}
 
       # git-cliff-action unpacks its binary into ./git-cliff/ inside the
       # caller's checkout and never removes it. Any later step that inspects
@@ -1114,7 +1151,8 @@ jobs:
           attempt = int(os.environ["RUN_ATTEMPT"])
           if not re.fullmatch(r"[A-Za-z0-9_.-]+\.ya?ml", workflow):
               fail("Invalid native workflow filename for release retry")
-          version = re.compile(re.escape(prefix) + r"([0-9]+)\.([0-9]+)\.([0-9]+)")
+          # SemVer core without leading zeros (strongo/cicd#124).
+          version = re.compile(re.escape(prefix) + r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
           runs = get("repos/" + repo + "/actions/workflows/" + workflow + "/runs?event=workflow_dispatch&head_sha=" + sha + "&per_page=100")
           items = runs.get("workflow_runs")
           total = runs.get("total_count")
@@ -1180,11 +1218,13 @@ jobs:
             [ "$candidate" != "$baseline" ] &&
               [ "$(printf '%s\n%s\n' "$baseline" "$candidate" | sort -V | tail -n 1)" = "$candidate" ]
           }
+          # SemVer core without leading zeros (strongo/cicd#124).
+          semver_core='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
           latest_tag="$LATEST_TAG"
           previous_version="$PREVIOUS_VERSION"
           proposed_tag="$(printf '%s' "$PROPOSED_VERSION" | tr -d '\r\n')"
           next_version="${proposed_tag#"$PREFIX"}"
-          if [[ "$next_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_is_greater "$next_version" "$previous_version"; then
+          if [[ "$next_version" =~ $semver_core ]] && version_is_greater "$next_version" "$previous_version"; then
             printf 'previous_version=%s\nnew_version=%s\nnew_tag=%s%s\nprevious_tag=%s\n' "$previous_version" "$next_version" "$PREFIX" "$next_version" "$latest_tag" >> "$GITHUB_OUTPUT"
             exit 0
           fi
