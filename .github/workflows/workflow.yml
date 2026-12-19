@@ -905,7 +905,7 @@ jobs:
           "$tool"
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10.0.0
         with:
           # PINNED. Without this the action resolves "latest" at run time, so a
           # golangci-lint release turns every Go repo in the fleet red at once
