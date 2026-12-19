@@ -70,7 +70,7 @@ runs:
         CGO_ENABLED: ${{ inputs.cgo_enabled == 'true' && '1' || '0' }}
 
     - name: Go lint
-      uses: golangci/golangci-lint-action@v9
+      uses: golangci/golangci-lint-action@v10.0.0
       env:
         CGO_ENABLED: ${{ inputs.cgo_enabled == 'true' && '1' || '0' }}
       with:
