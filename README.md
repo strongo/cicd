@@ -84,6 +84,24 @@ surface and is not part of this reusable-workflow timing policy. It uses `go
 mod download all` rather than `go get ./...`, so CI never rewrites a consumer's
 dependency requirements.
 
+## Tests run in a hostile environment
+
+`workflow.yml` runs your Go tests under settings that a test must not depend
+on, because a test that reads the machine passes in one place and fails, or is
+green without checking anything, in another:
+
+| Setting | What it catches |
+| --- | --- |
+| `TZ=Pacific/Kiritimati` (UTC+14) | reading local time as UTC or as a venue's time |
+| `TMPDIR` is a symlink | comparing a lexical path with a physical one, as on macOS |
+| a stray `go.work` above `TMPDIR` | building a temporary module without `GOWORK=off` |
+| no Git identity, another default branch, a rewritten `git@github.com:` URL | relying on the developer's Git configuration |
+| a decoy for each of the module's own commands on `PATH` | running an installed binary instead of the one under test |
+
+Only the test steps see these settings, and the runner's own Git configuration
+still applies. Fix a test that fails here by giving it its own fixture. To find
+out whether the environment is the cause, set `hostile_test_environment: false`.
+
 ## Custom coverage execution
 
 `workflow.yml` accepts an optional `coverage_command` for repositories whose
