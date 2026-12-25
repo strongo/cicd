@@ -426,9 +426,9 @@ on:
       release_decision:
         description: >-
           `not_releasable` when this main-branch run deliberately published
-          nothing: every commit since the last release has a non-releasing
-          title or changes no Go source or module file. Empty otherwise. A run
-          that should have published and could not fails instead.
+          nothing: the last tag has a public release, and every commit since
+          it has a non-releasing title or changes no shipped Go code. Empty
+          otherwise. A run that left shipped Go code unreleased fails.
         value: ${{ jobs.release.outputs.release_decision }}
 #  push:
 #    tags:
@@ -1286,12 +1286,12 @@ jobs:
             display_default_bump="${DEFAULT_BUMP:-<empty>}"
             if [ "$COLD_START" = "true" ]; then
               baseline_label="no previous tag (this would have been the first release)"
-              cause="no commit in this repo's entire history is a releasing type under the configured commit parsers (git-cliff proposed ${display_proposed}, i.e. no bump at all) -- only chore:/ci:/docs:/refactor: commits, or no commits, so there is nothing to bootstrap"
+              cause="no commit in this repo's entire history is a releasing type under the configured commit parsers (git-cliff proposed ${display_proposed}, i.e. no bump at all) -- only chore:/ci:/docs:/refactor: commits, commits whose title git-cliff cannot read, or no commits"
             else
               baseline_label="${latest_tag} (previous_version ${previous_version})"
               cause="no commit since ${latest_tag} is a releasing type under the configured commit parsers (git-cliff proposed ${display_proposed}, not greater than ${previous_version}) and default_bump is '${display_default_bump}', which does not force a release"
             fi
-            echo "::notice title=No release published this run::Declining to cut a tag or run GoReleaser. Proposed version: ${display_proposed}. Baseline: ${baseline_label}. default_bump: '${display_default_bump}'. Reason: ${cause}. This is the expected outcome for a no-op merge, not a failure."
+            echo "::notice title=No release published this run::Declining to cut a tag or run GoReleaser. Proposed version: ${display_proposed}. Baseline: ${baseline_label}. default_bump: '${display_default_bump}'. Reason: ${cause}. The next step fails the run if this leaves shipped Go code unreleased."
             exit 0
           fi
           case "$DEFAULT_BUMP" in patch|minor|major) ;; *) echo "Unsupported default_bump: $DEFAULT_BUMP" >&2; exit 1 ;; esac
@@ -1311,7 +1311,8 @@ jobs:
       # another job had already pushed the tag. Only a decision the authors took
       # stays green: a chore/ci/docs/refactor title, or no Go change at all.
       # Any other title git-cliff could read would have produced a version, so
-      # what is left here is a title it could not read.
+      # what is left here is a title it could not read. Merge commits are not
+      # read, so Go code changed only while resolving a conflict is missed.
       - name: Require a deliberate decision not to publish
         id: no_publication
         if: ${{ github.ref == 'refs/heads/main' && github.ref_type != 'tag' && steps.resolved_bump.outputs.new_version == '' && steps.retry_native_tag.outputs.tag == '' && steps.retry_native_tag.outputs.already_published != 'true' }}
@@ -1322,35 +1323,70 @@ jobs:
           LATEST_TAG: ${{ steps.previous_tag.outputs.latest_tag }}
         run: |
           set -euo pipefail
-          if [ -n "$LATEST_TAG" ] && [ "$(git rev-parse --verify "refs/tags/${LATEST_TAG}^{commit}")" = "$(git rev-parse --verify HEAD)" ]; then
-            # Someone tagged this commit before this run could. A draft release
-            # also answers 404 here.
+          # Titles, paths and API replies are printed inside a workflow command.
+          printable() {
+            local text="${1//[[:cntrl:]]/ }"
+            printf '%s' "${text//%/%25}"
+          }
+          # Prints the first path, of a NUL-separated list, that ships Go code.
+          first_shipped() {
+            local path found=""
+            while IFS= read -r -d '' path; do
+              [ -z "$found" ] || continue
+              case "/$path" in
+                */testdata/* | *_test.go) ;;
+                *.go | */go.mod | */go.sum) found="$path" ;;
+              esac
+            done
+            printf '%s' "$found"
+          }
+
+          # Looked up wherever the tag points: a tag without a release is still a
+          # missed release after the next docs merge. The release may be in
+          # progress in another run, so wait for it first.
+          if [ -n "$LATEST_TAG" ]; then
             encoded_tag="$(jq -rn --arg tag "$LATEST_TAG" '$tag | @uri')"
-            if ! lookup="$(gh api "repos/${REPO}/releases/tags/${encoded_tag}" --jq .html_url 2>&1)"; then
-              if [[ "$lookup" == *"HTTP 404"* ]]; then
-                echo "::error title=Tagged but never released::${LATEST_TAG} points at this commit but has no public release, and this run will not publish it: another job, or an earlier attempt of this run, pushed the tag first. If a run for the tag is still publishing, re-run this job when it ends. Otherwise push the next version tag to release this code. If the CI workflow pushes tags, set disable-version-bumping: true there."
-              else
-                echo "::error title=Release state unknown::Cannot read the release of ${LATEST_TAG}: ${lookup//$'\n'/ }"
+            for attempt in $(seq 1 20); do
+              if lookup="$(gh api "repos/${REPO}/releases/tags/${encoded_tag}" --jq .html_url 2>&1)"; then
+                lookup=""
+                break
               fi
+              if [ "$attempt" -lt 20 ]; then sleep 30; fi
+            done
+            if [[ "$lookup" == *"HTTP 404"* ]]; then
+              # A draft release answers 404 too.
+              echo "::error title=Tagged but never released::$(printable "$LATEST_TAG") has no public release, and this run will not publish it. Push the next version tag, or land a fix: or feat: commit, to release that code. If a run for the tag is still publishing, re-run this job when it ends. If the CI workflow pushes tags, set disable-version-bumping: true there."
+              exit 1
+            elif [ -n "$lookup" ]; then
+              echo "::error title=Release state unknown::Cannot read the release of $(printable "$LATEST_TAG"): $(printable "$lookup")"
               exit 1
             fi
           fi
-          # Keep in step with commit_parsers in "Prepare git-cliff configuration".
-          deliberate='^(chore|ci|docs|refactor)(\(.+\))?:'
-          commits="$(git rev-list --no-merges "${LATEST_TAG:+${LATEST_TAG}..}HEAD")"
+
           unpublished=""
-          while IFS= read -r commit; do
-            [ -n "$commit" ] || continue
-            subject="$(git log -1 --format=%s "$commit")"
-            if [[ "$subject" =~ $deliberate ]]; then continue; fi
-            changed="$(git diff-tree --root --no-commit-id --name-only -r "$commit")"
-            shipped="$(awk '/(^|\/)testdata\// || /_test\.go$/ { next } /\.go$/ || /(^|\/)go\.(mod|sum)$/ { print; exit }' <<< "$changed")"
-            if [ -n "$shipped" ]; then
-              unpublished+="${commit:0:12} \"${subject}\" changes ${shipped}; "
-            fi
-          done <<< "$commits"
-          if [ -n "$unpublished" ]; then
-            echo "::error title=Go changes would not be released::No version was computed since ${LATEST_TAG:-the first commit}, but these commits change shipped Go code under a title git-cliff cannot read as a conventional commit: ${unpublished}Land a fix: or feat: commit, or push the next version tag, to release them. To keep such titles off main, set require_conventional_pr_title in the CI workflow."
+          count=0
+          # Nothing is left out when the shipped code equals the last tag's, for
+          # example after a commit and its revert.
+          if [ -z "$LATEST_TAG" ] || [ -n "$(git diff -z --no-renames --name-only "refs/tags/${LATEST_TAG}" HEAD | first_shipped)" ]; then
+            # Keep in step with commit_parsers in "Prepare git-cliff configuration".
+            deliberate='^(chore|ci|docs|refactor)(\(.+\))?:'
+            commits="$(git rev-list --no-merges "${LATEST_TAG:+refs/tags/${LATEST_TAG}..}HEAD")"
+            while IFS= read -r commit; do
+              [ -n "$commit" ] || continue
+              subject="$(git log -1 --format=%s "$commit")"
+              if [[ "$subject" =~ $deliberate ]]; then continue; fi
+              shipped="$(git diff-tree -z --root --no-commit-id --no-renames --name-only -r "$commit" | first_shipped)"
+              [ -n "$shipped" ] || continue
+              count=$((count + 1))
+              # GitHub cuts an annotation at 4096 characters.
+              if [ "$count" -le 10 ]; then
+                unpublished+=" ${commit:0:12} \"$(printable "${subject:0:120}")\" changes $(printable "${shipped:0:120}");"
+              fi
+            done <<< "$commits"
+          fi
+          if [ "$count" -gt 0 ]; then
+            if [ "$count" -gt 10 ]; then unpublished+=" and $((count - 10)) more"; fi
+            echo "::error title=Go changes would not be released::No version was computed since ${LATEST_TAG:-the first commit}, but ${count} commit(s) change shipped Go code under a title git-cliff cannot read as a conventional commit. Land a fix: or feat: commit, or push the next version tag, to release them. To keep such titles off main, set require_conventional_pr_title in the CI workflow. Commits:${unpublished}"
             exit 1
           fi
           echo "release_decision=not_releasable" >> "$GITHUB_OUTPUT"

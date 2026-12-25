@@ -55,8 +55,10 @@ func (history releaseHistory) commit(subject string, files ...string) {
 func (history releaseHistory) decide(latestTag, ghScript string) (decision, output string, err error) {
 	history.t.Helper()
 	bin := history.t.TempDir()
-	if writeErr := os.WriteFile(filepath.Join(bin, "gh"), []byte("#!/bin/bash\n"+ghScript+"\n"), 0o700); writeErr != nil {
-		history.t.Fatal(writeErr)
+	for name, script := range map[string]string{"gh": ghScript, "sleep": `echo "slept $1"`} {
+		if writeErr := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+script+"\n"), 0o700); writeErr != nil {
+			history.t.Fatal(writeErr)
+		}
 	}
 	outputFile := filepath.Join(history.t.TempDir(), "github-output")
 	if writeErr := os.WriteFile(outputFile, nil, 0o600); writeErr != nil {
@@ -74,8 +76,9 @@ func (history releaseHistory) decide(latestTag, ghScript string) (decision, outp
 }
 
 const (
-	noReleaseLookup = `echo "unexpected gh $*" >&2; exit 30`
-	notReleasable   = "release_decision=not_releasable"
+	released      = `echo https://example.invalid/release`
+	notFound      = `echo 'gh: Not Found (HTTP 404)' >&2; exit 1`
+	notReleasable = "release_decision=not_releasable"
 )
 
 func TestReleaseWithoutAVersionPassesOnlyWhenItWasDecided(t *testing.T) {
@@ -97,6 +100,8 @@ func TestReleaseWithoutAVersionPassesOnlyWhenItWasDecided(t *testing.T) {
 		{"dependency update", []commit{{"Bump the toolchain", []string{"go.mod"}}}, "changes go.mod"},
 		{"nested module", []commit{{"Bump the toolchain", []string{"tools/go.sum"}}}, "changes tools/go.sum"},
 		{"hidden behind a later deliberate commit", []commit{{"Add export (#142)", []string{"export.go"}}, {"docs: export", []string{"README.md"}}}, "changes export.go"},
+		{"non-ASCII path", []commit{{"Add naive", []string{"naïve.go"}}}, "changes naïve.go"},
+		{"quoted path", []commit{{"Add odd", []string{`a"b/x.go`}}}, `changes a"b/x.go`},
 		{"revert without a type", []commit{{`Revert "feat: export"`, []string{"export.go"}}}, "changes export.go"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -106,7 +111,7 @@ func TestReleaseWithoutAVersionPassesOnlyWhenItWasDecided(t *testing.T) {
 			for _, commit := range tc.commits {
 				history.commit(commit.subject, commit.files...)
 			}
-			decision, output, err := history.decide("v1.2.3", noReleaseLookup)
+			decision, output, err := history.decide("v1.2.3", released)
 			if tc.wantFail == "" {
 				if err != nil || decision != notReleasable {
 					t.Fatalf("decision = %q, %v\n%s", decision, err, output)
@@ -127,10 +132,10 @@ func TestReleaseWithoutAVersionReadsMergedCommitsAndTheFirstRelease(t *testing.T
 	history.commit("Speed it up", "fast.go")
 	history.git("switch", "-q", "main")
 	history.git("merge", "-q", "--no-ff", "-m", "Merge pull request #7 from acme/topic", "topic")
-	if _, output, err := history.decide("v1.2.3", noReleaseLookup); err == nil || !strings.Contains(output, `"Speed it up" changes fast.go`) || strings.Contains(output, "Merge pull request") {
+	if _, output, err := history.decide("v1.2.3", released); err == nil || !strings.Contains(output, `"Speed it up" changes fast.go`) || strings.Contains(output, "Merge pull request") {
 		t.Fatalf("a commit behind a merge: %v\n%s", err, output)
 	}
-	if _, output, err := history.decide("", noReleaseLookup); err == nil || !strings.Contains(output, "since the first commit") {
+	if _, output, err := history.decide("", released); err == nil || !strings.Contains(output, "since the first commit") {
 		t.Fatalf("a repository without a tag: %v\n%s", err, output)
 	}
 }
@@ -139,9 +144,10 @@ func TestReleaseWithoutAVersionReadsMergedCommitsAndTheFirstRelease(t *testing.T
 // release run found nothing to do and went green on every merge.
 func TestReleaseWithoutAVersionFailsOnATagNobodyReleased(t *testing.T) {
 	for _, tc := range []struct{ name, tag, gh, want string }{
-		{"released", "v1.2.4", `echo https://example.invalid/release`, ""},
+		{"released", "v1.2.4", released, ""},
+		{"released while the run waits", "v1.2.4", `[ -e "$0.again" ] || { touch "$0.again"; echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }`, ""},
 		{"prefixed tag", "cli/v1.2.4", `[ "$2" = repos/acme/cli/releases/tags/cli%2Fv1.2.4 ] || exit 30; echo ok`, ""},
-		{"never released", "v1.2.4", `echo 'gh: Not Found (HTTP 404)' >&2; exit 1`, "::error title=Tagged but never released::v1.2.4"},
+		{"never released", "v1.2.4", notFound, "::error title=Tagged but never released::v1.2.4"},
 		{"unknown", "v1.2.4", `echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1`, "::error title=Release state unknown::"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -162,6 +168,50 @@ func TestReleaseWithoutAVersionFailsOnATagNobodyReleased(t *testing.T) {
 	}
 }
 
+// The feature tagged without a release is still missing after the next merge.
+func TestReleaseWithoutAVersionStaysRedUntilTheLastTagIsReleased(t *testing.T) {
+	history := newReleaseHistory(t)
+	history.commit("feat: export", "export.go")
+	history.git("tag", "v1.2.4")
+	history.commit("docs: export", "README.md")
+	decision, output, err := history.decide("v1.2.4", notFound)
+	if err == nil || decision != "" || !strings.Contains(output, "::error title=Tagged but never released::v1.2.4") {
+		t.Fatalf("decision = %q, %v\n%s", decision, err, output)
+	}
+	if waits := strings.Count(output, "slept 30"); waits != 19 {
+		t.Errorf("waited %d times for a release in progress, want 19", waits)
+	}
+}
+
+func TestReleaseWithoutAVersionPassesWhenARevertRestoresTheReleasedCode(t *testing.T) {
+	history := newReleaseHistory(t)
+	history.commit("feat: export", "export.go")
+	history.git("tag", "v1.2.4")
+	history.commit("Add more", "export.go", "more.go")
+	history.git("revert", "--no-edit", "HEAD")
+	if decision, output, err := history.decide("v1.2.4", released); err != nil || decision != notReleasable {
+		t.Fatalf("decision = %q, %v\n%s", decision, err, output)
+	}
+}
+
+func TestReleaseWithoutAVersionPrintsHostileTitlesAsText(t *testing.T) {
+	history := newReleaseHistory(t)
+	history.git("tag", "v1.2.3")
+	history.commit("Add\r::warning::100%0Afake $(touch pwned)", "a.go")
+	for range 11 {
+		history.commit("Add more", "a.go", "b.go")
+		history.commit("Take it back", "b.go")
+	}
+	history.git("commit", "-q", "--amend", "-m", "Add\r::warning::100%0Afake $(touch pwned)")
+	_, output, err := history.decide("v1.2.3", released)
+	if err == nil || strings.ContainsAny(output, "\r") || !strings.Contains(output, `"Add ::warning::100%250Afake $(touch pwned)" changes`) {
+		t.Fatalf("%v\n%q", err, output)
+	}
+	if strings.Count(output, `" changes `) != 10 || !strings.Contains(output, "and 13 more") {
+		t.Errorf("the list must stop at ten commits:\n%s", output)
+	}
+}
+
 // The step must run exactly when no version was computed, and must agree with
 // git-cliff on which titles are deliberate.
 func TestReleaseWithoutAVersionIsWiredIntoTheReleaseJob(t *testing.T) {
@@ -174,10 +224,16 @@ func TestReleaseWithoutAVersionIsWiredIntoTheReleaseJob(t *testing.T) {
 	}
 	step := workflow[start:tag]
 	for _, want := range []string{
-		"github.ref == 'refs/heads/main'",
-		"steps.resolved_bump.outputs.new_version == ''",
-		"steps.retry_native_tag.outputs.tag == ''",
-		"steps.retry_native_tag.outputs.already_published != 'true'",
+		`        id: no_publication
+        if: ${{ github.ref == 'refs/heads/main' && github.ref_type != 'tag' && steps.resolved_bump.outputs.new_version == '' && steps.retry_native_tag.outputs.tag == '' && steps.retry_native_tag.outputs.already_published != 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          LATEST_TAG: ${{ steps.previous_tag.outputs.latest_tag }}
+        run: |
+          set -euo pipefail
+`,
 		`deliberate='^(chore|ci|docs|refactor)(\(.+\))?:'`,
 	} {
 		if !strings.Contains(step, want) {

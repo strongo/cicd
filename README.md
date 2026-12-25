@@ -834,17 +834,22 @@ it, so a no-op merge is legible from the run summary without opening logs.
 ### A run that should have released fails
 
 A decline stays green only when it was a decision. `release.yml` fails a `main`
-run that computed no version when either of these holds:
+run that computed no version when any of these holds:
 
 - A commit since the last tag changes shipped Go code (`*.go` outside tests and
   `testdata`, `go.mod`, `go.sum`) under a title git-cliff cannot read, such as
-  `Merge 1 worktree candidates into main`. Land a `fix:` or `feat:` commit, or
-  push the next version tag, to release it.
-- The last tag points at the commit being released but has no public release:
-  another job, or an earlier attempt of the run, pushed the tag first.
+  `Merge 1 worktree candidates into main`, and the code still differs from the
+  last tag. Land a `fix:` or `feat:` commit, or push the next version tag, to
+  release it.
+- The last tag has no public release: another job pushed it, or an earlier run
+  failed after pushing it. The run waits up to ten minutes for a release that is
+  still in progress, then fails on every merge until a version is released.
+- GitHub does not say whether the last tag has a release.
 
-Otherwise the workflow output `release_decision` is `not_releasable`, so a
-caller can tell a deliberate no-op from a release without reading logs.
+When none holds, the workflow output `release_decision` is `not_releasable`. It
+is empty in every other case, including a run that released a version. Two kinds
+of change are not detected: files other than Go code under an unreadable title,
+and Go code changed only while resolving a merge conflict.
 
 ### `default_bump` input
 
