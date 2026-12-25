@@ -733,3 +733,23 @@ func TestPolicyRejectsInvalidRunnerSelection(t *testing.T) {
 		t.Fatal("invalid runner JSON must be rejected")
 	}
 }
+
+// A receipt made without the hostile test environment must not satisfy a run
+// that asks for it.
+func TestPolicyDigestBindsTheHostileTestEnvironment(t *testing.T) {
+	digest := func(value string) string {
+		t.Setenv("CI_POLICY_HOSTILE_TEST_ENVIRONMENT", value)
+		policy, err := PolicyFromEnvironment()
+		if err != nil {
+			t.Fatal(err)
+		}
+		digest, err := PolicyDigest(policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return digest
+	}
+	if on := digest("true"); on == digest("false") || on != digest("") {
+		t.Fatal("the policy digest must change with the setting, and unset must mean on")
+	}
+}

@@ -55,7 +55,7 @@ func TestGoCIWorkflowExactTreeReuseIsOptInAndFailClosed(t *testing.T) {
 	if !strings.Contains(build, "if: ${{ !cancelled() }}") {
 		t.Fatal("build job must still run after exact-tree validation reuse")
 	}
-	if strings.Count(build, "!(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '\"ubuntu-latest\"')") != 6 {
+	if strings.Count(build, "!(needs.validation_reuse.outputs.reuse_valid == 'true' && env.CI_POLICY_RUNS_ON == '\"ubuntu-latest\"')") != 7 {
 		t.Fatal("every test and coverage step must be guarded by the verified reuse output")
 	}
 	buildStep := workflowStep(t, build, "Build", "Set up Java JRE 24")
@@ -318,6 +318,16 @@ func TestGoCIWorkflowMintsRepositoryScopedGitHubAppTokenPerJob(t *testing.T) {
 		preflight := workflowStep(t, job, "Validate scoped GitHub App configuration", "Mint scoped GitHub App token for GOPRIVATE")
 		if !strings.Contains(preflight, "repositories+=(\"$repository\")") || !strings.Contains(preflight, ">> \"$GITHUB_OUTPUT\"") {
 			t.Errorf("%s does not normalize and validate repositories before token minting", jobName)
+		}
+		if jobName == "go_test_build" {
+			// Not a credential: the hostile test environment rewrites a remote to
+			// an address that cannot exist, for the test steps only.
+			hostile := namedWorkflowRunBlock(t, job, hostileEnvironmentStep)
+			const rewrite = `[url "https://hostile.invalid/"]\n\tinsteadOf = git@github.com:\n`
+			if strings.Count(hostile, "insteadOf") != 1 || !strings.Contains(hostile, rewrite) {
+				t.Errorf("the hostile test environment must rewrite only to an address that cannot exist")
+			}
+			job = strings.Replace(job, rewrite, "", 1)
 		}
 		if strings.Contains(job, "insteadOf") {
 			t.Errorf("%s must not use prefix URL rewriting for private-module credentials", jobName)

@@ -50,6 +50,8 @@ func TestRun(t *testing.T) {
 // The real go list, on a throwaway module: a test import is found, and the
 // module directory is honoured.
 func TestGoList(t *testing.T) {
+	// A go.work above the temporary directory must not own the module.
+	t.Setenv("GOWORK", "off")
 	dir := t.TempDir()
 	write := func(name, body string) {
 		t.Helper()

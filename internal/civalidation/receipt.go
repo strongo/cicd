@@ -59,6 +59,7 @@ type Policy struct {
 	ExactTreeValidationReuse                bool   `json:"exact_tree_validation_reuse"`
 	ValidateOnMain                          bool   `json:"validate_on_main"`
 	ValidationReceiptRetentionDays          string `json:"validation_receipt_retention_days"`
+	HostileTestEnvironment                  bool   `json:"hostile_test_environment"`
 	RunsOn                                  string `json:"runs_on"`
 }
 
@@ -106,7 +107,7 @@ func PolicyFromEnvironment() (Policy, error) {
 		}
 		return parsed, nil
 	}
-	// Unset means the workflow default, which for this one input is true:
+	// Unset means the workflow default, which for these inputs is true:
 	// an absent or mis-plumbed value must never silently disable validation.
 	booleanDefaultTrue := func(name string) (bool, error) {
 		if strings.TrimSpace(os.Getenv(name)) == "" {
@@ -163,6 +164,10 @@ func PolicyFromEnvironment() (Policy, error) {
 		return Policy{}, err
 	}
 	validateOnMain, err := booleanDefaultTrue("CI_POLICY_VALIDATE_ON_MAIN")
+	if err != nil {
+		return Policy{}, err
+	}
+	hostileTestEnvironment, err := booleanDefaultTrue("CI_POLICY_HOSTILE_TEST_ENVIRONMENT")
 	if err != nil {
 		return Policy{}, err
 	}
@@ -232,6 +237,7 @@ func PolicyFromEnvironment() (Policy, error) {
 		ExactTreeValidationReuse:                reuse,
 		ValidateOnMain:                          validateOnMain,
 		ValidationReceiptRetentionDays:          receiptRetention,
+		HostileTestEnvironment:                  hostileTestEnvironment,
 		RunsOn:                                  runsOn,
 	}, nil
 }
