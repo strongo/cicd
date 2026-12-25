@@ -17,6 +17,8 @@ const hostileEnvironmentStep = "Prepare hostile test environment"
 // on a friendly machine.
 var naiveModule = map[string]string{
 	"go.mod": "module example.invalid/sample\n\ngo 1.21\n",
+	// Shields the module when these tests themselves run below a stray go.work.
+	"go.work": "go 1.21\n\nuse .\n",
 	"cmd/sampletool/main.go": `package main
 
 func main() { print("sampletool") }
@@ -98,8 +100,8 @@ func TestRunsWhicheverBinaryIsOnThePath(t *testing.T) {
 `,
 }
 
-// hostileRun is a friendly machine: UTC, no symlinks, an identity in the
-// environment, and a runner configuration such as private-module setup writes.
+// hostileRun is a friendly machine: UTC, no symlinks, GOWORK=off, an identity in
+// the environment, and a runner configuration such as private-module setup writes.
 type hostileRun struct {
 	module, runnerTemp string
 	environment        []string
@@ -133,7 +135,7 @@ func newHostileRun(t *testing.T) hostileRun {
 	paths := strings.Split(strings.TrimSpace(string(goEnvironment)), "\n")
 	run.environment = []string{
 		"PATH=" + os.Getenv("PATH"), "HOME=" + filepath.Join(root, "home"), "TMPDIR=" + filepath.Join(root, "tmp"),
-		"GOCACHE=" + paths[0], "GOMODCACHE=" + paths[1], "GOPATH=" + paths[2], "GOFLAGS=-mod=mod", "GOTOOLCHAIN=local",
+		"GOCACHE=" + paths[0], "GOMODCACHE=" + paths[1], "GOPATH=" + paths[2], "GOWORK=off", "GOTOOLCHAIN=local",
 		"TZ=UTC", "RUNNER_TEMP=" + run.runnerTemp,
 		"GIT_AUTHOR_NAME=a", "GIT_AUTHOR_EMAIL=a@example.invalid", "GIT_COMMITTER_NAME=a", "GIT_COMMITTER_EMAIL=a@example.invalid",
 	}

@@ -331,6 +331,7 @@ env:
   CI_POLICY_ARTIFACT_ON_MAIN_ONLY: ${{ inputs.artifact_on_main_only }}
   CI_POLICY_VALIDATE_ON_MAIN: ${{ inputs.validate_on_main }}
   CI_POLICY_EXACT_TREE_VALIDATION_REUSE: ${{ inputs.reuse_exact_tree_validation }}
+  CI_POLICY_HOSTILE_TEST_ENVIRONMENT: ${{ inputs.hostile_test_environment }}
   CI_POLICY_VALIDATION_RECEIPT_RETENTION_DAYS: ${{ inputs.validation_receipt_retention_days }}
   # The resolved runner selection, after the private-repository check, so a
   # runner change forces revalidation instead of reusing an old receipt.
@@ -1482,7 +1483,8 @@ jobs:
             fi
             printf '[user]\n\tuseConfigOnly = true\n'
             printf '[init]\n\tdefaultBranch = hostile-default\n'
-            printf '[url "https://github.com/"]\n\tinsteadOf = git@github.com:\n'
+            # To an address that cannot exist, so no credential ever applies.
+            printf '[url "https://hostile.invalid/"]\n\tinsteadOf = git@github.com:\n'
           } > "$root/gitconfig"
           decoy_names="$(go list -f '{{if eq .Name "main"}}{{.ImportPath}}{{end}}' ./... 2>/dev/null | sed 's|/v[0-9]*$||; s|.*/||' | sort -u)" || decoy_names=""
           for name in $decoy_names; do
