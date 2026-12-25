@@ -264,23 +264,27 @@ func TestReleaseWithoutAVersionPassesWhenARevertRestoresTheReleasedCode(t *testi
 
 // The unreleased code is still there after a deliberate commit moves it.
 func TestReleaseWithoutAVersionFollowsCodeMovedByADeliberateCommit(t *testing.T) {
-	for name, move := range map[string]func(releaseHistory){
-		"to a new file": func(history releaseHistory) {
+	for name, move := range map[string]struct {
+		from string
+		by   func(releaseHistory)
+	}{
+		"to a new file": {"export.go", func(history releaseHistory) {
 			history.git("mv", "export.go", "moved.go")
 			history.git("commit", "-q", "-m", "refactor: move")
-		},
-		"to an existing file": func(history releaseHistory) {
+		}},
+		"to an existing file": {"a.go", func(history releaseHistory) {
 			history.git("checkout", "-q", "v1.2.4", "--", "a.go")
 			history.commit("refactor: move", "c.go")
-		},
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			history := newReleaseHistory(t)
 			history.commit("feat: start", "a.go", "c.go")
 			history.git("tag", "v1.2.4")
-			history.commit("Add export", "a.go", "export.go")
-			move(history)
-			if decision, output, err := history.decide("v1.2.4", released); err == nil || decision != "" || !strings.Contains(output, `"Add export" changes a.go`) {
+			// One file only, so that nothing it changed still differs after the move.
+			history.commit("Add export", move.from)
+			move.by(history)
+			if decision, output, err := history.decide("v1.2.4", released); err == nil || decision != "" || !strings.Contains(output, `"Add export" changes `+move.from) {
 				t.Fatalf("decision = %q, %v\n%s", decision, err, output)
 			}
 		})
