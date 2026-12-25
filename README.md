@@ -850,6 +850,33 @@ naming the proposed version, the baseline it was compared against, the
 surfaces it on the run's Annotations panel regardless of which step emitted
 it, so a no-op merge is legible from the run summary without opening logs.
 
+### A run that should have released fails
+
+A decline stays green only when it was a decision. `release.yml` fails a `main`
+run that computed no version when any of these holds:
+
+- A commit since the last tag changes shipped Go code (`*.go` outside tests and
+  `testdata`, `go.mod`, `go.sum`) under a title git-cliff cannot read, such as
+  `Merge 1 worktree candidates into main`, and shipped Go code still differs
+  from the last tag. Land a `fix:` or `feat:` commit, or push the next version tag, to
+  release it.
+- The last tag has no public release: another job pushed it, or an earlier run
+  failed after pushing it. For a tag younger than two hours (a lightweight tag
+  counts from its commit's date) the run waits up to ten minutes for a release
+  that is still in progress. It then fails on every
+  merge until a version is released.
+- GitHub does not say whether the last tag has a release.
+
+Set `tags_have_public_releases: false` when a tag has no public GitHub release in
+the same repository by design: `release.disable` in GoReleaser, a release in
+another repository, or drafts published by hand. The last two checks are then
+skipped and `release_decision` stays empty.
+
+When none holds, the workflow output `release_decision` is `not_releasable`. It
+is empty in every other case, including a run that released a version. Two kinds
+of change are not detected: files other than Go code under an unreadable title,
+and Go code changed only while resolving a merge conflict.
+
 ### `default_bump` input
 
 Controls what happens when **no** commit since the last tag implies a bump
