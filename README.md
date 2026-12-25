@@ -95,11 +95,12 @@ green without checking anything, in another:
 | `TZ=Pacific/Kiritimati` (UTC+14) | reading local time as UTC or as a venue's time |
 | `TMPDIR` is a symlink | comparing a lexical path with a physical one, as on macOS |
 | a stray `go.work` above `TMPDIR` | building a temporary module without `GOWORK=off` |
-| no Git identity, another default branch, a rewritten `git@github.com:` URL | relying on the developer's Git configuration |
+| no Git identity except one in the runner's own configuration, another default branch, a rewritten `git@github.com:` URL | relying on the developer's Git configuration |
 | a decoy for each of the module's own commands on `PATH` | running an installed binary instead of the one under test |
 
 Only the test steps see these settings, and the runner's own Git configuration
-still applies. Fix a test that fails here by giving it its own fixture. To find
+still applies. `TMPDIR` is longer than `/tmp` (`/home/runner/work/_temp/h/t`), which
+leaves less room for a Unix socket path. Fix a test that fails here by giving it its own fixture. To find
 out whether the environment is the cause, set `hostile_test_environment: false`.
 
 ## Custom coverage execution

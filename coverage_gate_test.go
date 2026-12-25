@@ -186,5 +186,10 @@ func goCIWorkflowRunBlock(t *testing.T, stepName string) string {
 	if start == -1 {
 		t.Fatalf("go CI workflow has no %q step", stepName)
 	}
-	return yamlRunBlock(t, workflow[start+1:])
+	// The whole step: some steps have their run block before their name.
+	step := workflow[strings.LastIndex(workflow[:start], "\n      - "):]
+	if end := strings.Index(step[1:], "\n      - "); end != -1 {
+		step = step[:end+1]
+	}
+	return yamlRunBlock(t, step)
 }

@@ -155,7 +155,7 @@ func (run hostileRun) prepare(t *testing.T) (hostileEnv string) {
 	if output, err := run.script(namedWorkflowRunBlock(t, readGoCIWorkflow(t), hostileEnvironmentStep)); err != nil {
 		t.Fatalf("prepare: %v\n%s", err, output)
 	}
-	return "HOSTILE_TEST_ENV=" + filepath.Join(run.runnerTemp, "hostile-go-test", "env.sh")
+	return "HOSTILE_TEST_ENV=" + filepath.Join(run.runnerTemp, "h", "env.sh")
 }
 
 // testStepScript is a test step's script as a caller with no coverpkg gets it.
@@ -173,6 +173,9 @@ func TestGoTestsThatReadTheMachineFailInTheHostileEnvironment(t *testing.T) {
 		t.Run(step, func(t *testing.T) {
 			run := newHostileRun(t)
 			script := testStepScript(t, step)
+			if own, other := `"$COVERAGE_COMMAND"`, step == "Run tests with coverage"; strings.Contains(script, own) != other || !strings.Contains(script, "go test ") {
+				t.Fatalf("this is not the script of %q:\n%s", step, script)
+			}
 
 			if output, err := run.script(script, "HOSTILE_TEST_ENV=", "COVERAGE_COMMAND="); err != nil {
 				t.Fatalf("the naive tests must pass on a friendly machine: %v\n%s", err, output)
@@ -185,6 +188,9 @@ func TestGoTestsThatReadTheMachineFailInTheHostileEnvironment(t *testing.T) {
 				if !strings.Contains(output, "--- FAIL: "+name[1]+" ") {
 					t.Errorf("%s did not fail in the hostile environment:\n%s", name[1], output)
 				}
+			}
+			if !strings.Contains(output, "auto-detection is disabled") {
+				t.Errorf("git may still invent an identity from the account and host name:\n%s", output)
 			}
 		})
 	}
@@ -200,9 +206,20 @@ func TestHostileEnvironmentReachesACustomCoverageCommand(t *testing.T) {
 
 func TestHostileEnvironmentKeepsWhatTheTestsNeed(t *testing.T) {
 	run := newHostileRun(t)
+	for name, content := range map[string]string{
+		filepath.Join(filepath.Dir(run.module), "home/.config/git/config"): "[runner]\n\txdg = kept too\n",
+		filepath.Join(run.module, "installed/sampletool"):                  "#!/bin/sh\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, []byte(content), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
 	environment := run.prepare(t)
 	// cmd/git shares its name with a real tool, which must not be shadowed.
-	output, err := run.script(`. "$HOSTILE_TEST_ENV"; git config --global --includes runner.credential; command -v git; command -v sampletool`, environment)
+	output, err := run.script(`. "$HOSTILE_TEST_ENV"; git config --global --includes runner.credential; git config --global --includes runner.xdg; command -v git; command -v sampletool; PATH="$PWD/installed:$PATH"; . "$HOSTILE_TEST_ENV"; command -v sampletool`, environment)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, output)
 	}
@@ -211,8 +228,8 @@ func TestHostileEnvironmentKeepsWhatTheTestsNeed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	decoys := filepath.Join(run.runnerTemp, "hostile-go-test", "bin")
-	if want := []string{"kept", realGit, filepath.Join(decoys, "sampletool")}; !slices.Equal(lines, want) {
+	decoys := filepath.Join(run.runnerTemp, "h", "bin")
+	if want := []string{"kept", "kept too", realGit, filepath.Join(decoys, "sampletool"), filepath.Join(run.module, "installed/sampletool")}; !slices.Equal(lines, want) {
 		t.Errorf("got %q, want %q", lines, want)
 	}
 }
@@ -229,7 +246,7 @@ func TestHostileEnvironmentIsOnUnlessTheCallerTurnsItOff(t *testing.T) {
 	if !regexp.MustCompile(`- name: ` + hostileEnvironmentStep + `\n\s+if: .* && inputs\.hostile_test_environment }}\n`).MatchString(workflow) {
 		t.Error("the preparation step must run only when the input is true")
 	}
-	const variable = `HOSTILE_TEST_ENV: ${{ inputs.hostile_test_environment && format('{0}/hostile-go-test/env.sh', runner.temp) || '' }}`
+	const variable = `HOSTILE_TEST_ENV: ${{ inputs.hostile_test_environment && format('{0}/h/env.sh', runner.temp) || '' }}`
 	if count := strings.Count(workflow, variable); count != 3 {
 		t.Errorf("%d test steps receive the environment, want 3", count)
 	}
