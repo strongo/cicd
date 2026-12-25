@@ -1374,32 +1374,36 @@ jobs:
             fi
           fi
 
-          # The shipped Go files that differ from the last release. A commit
-          # whose code was reverted since then left nothing out. Paths go through
-          # a file so that a failing git stops the step.
+          # Prints the first path that ships Go code. Paths go through a file so
+          # that a failing git stops the step.
+          first_shipped() {
+            local path
+            while IFS= read -r -d '' path; do
+              if ships_go "$path"; then printf '%s' "$path"; return; fi
+            done < "$paths"
+          }
           paths="$(mktemp)"
           base="refs/tags/${LATEST_TAG}"
           if [ -z "$LATEST_TAG" ]; then base="$(git hash-object -t tree /dev/null)"; fi
           git diff -z --no-renames --name-only "$base" HEAD > "$paths"
-          declare -A unreleased=()
-          while IFS= read -r -d '' path; do
-            if ships_go "$path"; then unreleased["$path"]=1; fi
-          done < "$paths"
 
           unpublished=""
           count=0
+          commits=""
+          # Nothing is left out when the shipped code equals the last tag's, for
+          # example after a commit and its revert. Otherwise every commit counts:
+          # its code may have moved to another file since.
+          if [ -n "$(first_shipped)" ]; then
+            commits="$(git rev-list --no-merges "${LATEST_TAG:+refs/tags/${LATEST_TAG}..}HEAD")"
+          fi
           # Keep in step with commit_parsers in "Prepare git-cliff configuration".
           deliberate='^(chore|ci|docs|refactor)(\(.+\))?:'
-          commits="$(git rev-list --no-merges "${LATEST_TAG:+refs/tags/${LATEST_TAG}..}HEAD")"
           while IFS= read -r commit; do
             [ -n "$commit" ] || continue
             subject="$(git log -1 --format=%s "$commit")"
             if [[ "$subject" =~ $deliberate ]]; then continue; fi
             git diff-tree -z --root --no-commit-id --no-renames --name-only -r "$commit" > "$paths"
-            shipped=""
-            while IFS= read -r -d '' path; do
-              if [ -n "${unreleased["$path"]:-}" ]; then shipped="$path"; break; fi
-            done < "$paths"
+            shipped="$(first_shipped)"
             [ -n "$shipped" ] || continue
             count=$((count + 1))
             # GitHub cuts an annotation at 4096 characters.

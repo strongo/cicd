@@ -838,12 +838,13 @@ run that computed no version when any of these holds:
 
 - A commit since the last tag changes shipped Go code (`*.go` outside tests and
   `testdata`, `go.mod`, `go.sum`) under a title git-cliff cannot read, such as
-  `Merge 1 worktree candidates into main`, and that code still differs from
-  the last tag. Land a `fix:` or `feat:` commit, or push the next version tag, to
+  `Merge 1 worktree candidates into main`, and shipped Go code still differs
+  from the last tag. Land a `fix:` or `feat:` commit, or push the next version tag, to
   release it.
 - The last tag has no public release: another job pushed it, or an earlier run
-  failed after pushing it. For a tag younger than two hours the run waits up to
-  ten minutes for a release that is still in progress. It then fails on every
+  failed after pushing it. For a tag younger than two hours (a lightweight tag
+  counts from its commit's date) the run waits up to ten minutes for a release
+  that is still in progress. It then fails on every
   merge until a version is released.
 - GitHub does not say whether the last tag has a release.
 
