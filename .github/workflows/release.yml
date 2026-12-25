@@ -182,6 +182,15 @@ on:
           conventional commit since the last tag implies one. Default 'false':
           docs/chore/ci-only merges cut no tag and publish nothing (GoReleaser is
           skipped). Set 'patch' to release on every merge to main.
+      tags_have_public_releases:
+        type: boolean
+        required: false
+        default: true
+        description: >-
+          Whether every version tag gets a public GitHub release in this
+          repository. A main run that computes no version then fails when the
+          last tag has none. Set false when GoReleaser has `release.disable`,
+          publishes to another repository, or leaves drafts to publish by hand.
       allow_major_version_bump:
         type: boolean
         required: false
@@ -428,7 +437,8 @@ on:
           `not_releasable` when this main-branch run deliberately published
           nothing: the last tag has a public release, and every commit since
           it has a non-releasing title or changes no shipped Go code. Empty
-          otherwise. A run that left shipped Go code unreleased fails.
+          otherwise, and always when `tags_have_public_releases` is false. A run
+          that left shipped Go code unreleased fails.
         value: ${{ jobs.release.outputs.release_decision }}
 #  push:
 #    tags:
@@ -1321,6 +1331,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           LATEST_TAG: ${{ steps.previous_tag.outputs.latest_tag }}
+          PUBLIC_RELEASES: ${{ inputs.tags_have_public_releases }}
         run: |
           set -euo pipefail
           # Titles, paths and API replies are printed inside a workflow command.
@@ -1328,68 +1339,83 @@ jobs:
             local text="${1//[[:cntrl:]]/ }"
             printf '%s' "${text//%/%25}"
           }
-          # Prints the first path, of a NUL-separated list, that ships Go code.
-          first_shipped() {
-            local path found=""
-            while IFS= read -r -d '' path; do
-              [ -z "$found" ] || continue
-              case "/$path" in
-                */testdata/* | *_test.go) ;;
-                *.go | */go.mod | */go.sum) found="$path" ;;
-              esac
-            done
-            printf '%s' "$found"
+          ships_go() {
+            case "/$1" in
+              */testdata/* | *_test.go) return 1 ;;
+              *.go | */go.mod | */go.sum) return 0 ;;
+            esac
+            return 1
           }
 
           # Looked up wherever the tag points: a tag without a release is still a
-          # missed release after the next docs merge. The release may be in
-          # progress in another run, so wait for it first.
-          if [ -n "$LATEST_TAG" ]; then
+          # missed release after the next docs merge.
+          if [ -n "$LATEST_TAG" ] && [ "$PUBLIC_RELEASES" = "true" ]; then
+            # A new tag may still be publishing in another run, so wait for it.
+            attempts=3
+            tagged_at="$(git for-each-ref --format='%(creatordate:unix)' "refs/tags/${LATEST_TAG}")"
+            if [ "$(($(date +%s) - tagged_at))" -lt 7200 ]; then attempts=20; fi
             encoded_tag="$(jq -rn --arg tag "$LATEST_TAG" '$tag | @uri')"
-            for attempt in $(seq 1 20); do
-              if lookup="$(gh api "repos/${REPO}/releases/tags/${encoded_tag}" --jq .html_url 2>&1)"; then
-                lookup=""
+            released=false
+            for attempt in $(seq 1 "$attempts"); do
+              if reply="$(timeout 60 gh api "repos/${REPO}/releases/tags/${encoded_tag}" --jq .html_url 2>&1)"; then
+                released=true
                 break
               fi
-              if [ "$attempt" -lt 20 ]; then sleep 30; fi
+              if [ "$attempt" -lt "$attempts" ]; then sleep 30; fi
             done
-            if [[ "$lookup" == *"HTTP 404"* ]]; then
-              # A draft release answers 404 too.
-              echo "::error title=Tagged but never released::$(printable "$LATEST_TAG") has no public release, and this run will not publish it. Push the next version tag, or land a fix: or feat: commit, to release that code. If a run for the tag is still publishing, re-run this job when it ends. If the CI workflow pushes tags, set disable-version-bumping: true there."
-              exit 1
-            elif [ -n "$lookup" ]; then
-              echo "::error title=Release state unknown::Cannot read the release of $(printable "$LATEST_TAG"): $(printable "$lookup")"
+            if [ "$released" != "true" ]; then
+              if [[ "$reply" == *"HTTP 404"* ]]; then
+                # A draft release answers 404 too.
+                echo "::error title=Tagged but never released::$(printable "$LATEST_TAG") has no public release in this repository, and this run will not publish it. Push the next version tag, or land a fix: or feat: commit, to release that code. If a run for the tag is still publishing, re-run this job when it ends. If the CI workflow pushes tags, set disable-version-bumping: true there. If this repository does not publish a public GitHub release for each tag, set tags_have_public_releases: false in the release workflow."
+              else
+                echo "::error title=Release state unknown::Cannot read the release of $(printable "$LATEST_TAG"): $(printable "${reply:-no answer}")"
+              fi
               exit 1
             fi
           fi
 
+          # The shipped Go files that differ from the last release. A commit
+          # whose code was reverted since then left nothing out. Paths go through
+          # a file so that a failing git stops the step.
+          paths="$(mktemp)"
+          base="refs/tags/${LATEST_TAG}"
+          if [ -z "$LATEST_TAG" ]; then base="$(git hash-object -t tree /dev/null)"; fi
+          git diff -z --no-renames --name-only "$base" HEAD > "$paths"
+          declare -A unreleased=()
+          while IFS= read -r -d '' path; do
+            if ships_go "$path"; then unreleased["$path"]=1; fi
+          done < "$paths"
+
           unpublished=""
           count=0
-          # Nothing is left out when the shipped code equals the last tag's, for
-          # example after a commit and its revert.
-          if [ -z "$LATEST_TAG" ] || [ -n "$(git diff -z --no-renames --name-only "refs/tags/${LATEST_TAG}" HEAD | first_shipped)" ]; then
-            # Keep in step with commit_parsers in "Prepare git-cliff configuration".
-            deliberate='^(chore|ci|docs|refactor)(\(.+\))?:'
-            commits="$(git rev-list --no-merges "${LATEST_TAG:+refs/tags/${LATEST_TAG}..}HEAD")"
-            while IFS= read -r commit; do
-              [ -n "$commit" ] || continue
-              subject="$(git log -1 --format=%s "$commit")"
-              if [[ "$subject" =~ $deliberate ]]; then continue; fi
-              shipped="$(git diff-tree -z --root --no-commit-id --no-renames --name-only -r "$commit" | first_shipped)"
-              [ -n "$shipped" ] || continue
-              count=$((count + 1))
-              # GitHub cuts an annotation at 4096 characters.
-              if [ "$count" -le 10 ]; then
-                unpublished+=" ${commit:0:12} \"$(printable "${subject:0:120}")\" changes $(printable "${shipped:0:120}");"
-              fi
-            done <<< "$commits"
-          fi
+          # Keep in step with commit_parsers in "Prepare git-cliff configuration".
+          deliberate='^(chore|ci|docs|refactor)(\(.+\))?:'
+          commits="$(git rev-list --no-merges "${LATEST_TAG:+refs/tags/${LATEST_TAG}..}HEAD")"
+          while IFS= read -r commit; do
+            [ -n "$commit" ] || continue
+            subject="$(git log -1 --format=%s "$commit")"
+            if [[ "$subject" =~ $deliberate ]]; then continue; fi
+            git diff-tree -z --root --no-commit-id --no-renames --name-only -r "$commit" > "$paths"
+            shipped=""
+            while IFS= read -r -d '' path; do
+              if [ -n "${unreleased["$path"]:-}" ]; then shipped="$path"; break; fi
+            done < "$paths"
+            [ -n "$shipped" ] || continue
+            count=$((count + 1))
+            # GitHub cuts an annotation at 4096 characters.
+            if [ "$count" -le 10 ]; then
+              unpublished+=" ${commit:0:12} \"$(printable "${subject:0:120}")\" changes $(printable "${shipped:0:120}");"
+            fi
+          done <<< "$commits"
           if [ "$count" -gt 0 ]; then
             if [ "$count" -gt 10 ]; then unpublished+=" and $((count - 10)) more"; fi
             echo "::error title=Go changes would not be released::No version was computed since ${LATEST_TAG:-the first commit}, but ${count} commit(s) change shipped Go code under a title git-cliff cannot read as a conventional commit. Land a fix: or feat: commit, or push the next version tag, to release them. To keep such titles off main, set require_conventional_pr_title in the CI workflow. Commits:${unpublished}"
             exit 1
           fi
-          echo "release_decision=not_releasable" >> "$GITHUB_OUTPUT"
+          # Without the lookup nobody knows whether the last tag was published.
+          if [ "$PUBLIC_RELEASES" = "true" ]; then
+            echo "release_decision=not_releasable" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Determine and push guarded tag
         id: tag

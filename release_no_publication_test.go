@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const noPublicationStep = "Require a deliberate decision not to publish"
@@ -35,6 +36,16 @@ func (history releaseHistory) git(args ...string) {
 	}
 }
 
+func (history releaseHistory) gitAt(when time.Time, args ...string) {
+	history.t.Helper()
+	command := exec.Command("git", args...)
+	command.Dir = history.dir
+	command.Env = append(os.Environ(), "GIT_COMMITTER_DATE="+when.Format(time.RFC3339))
+	if output, err := command.CombinedOutput(); err != nil {
+		history.t.Fatalf("git %s: %v\n%s", strings.Join(args, " "), err, output)
+	}
+}
+
 func (history releaseHistory) commit(subject string, files ...string) {
 	history.t.Helper()
 	for _, file := range files {
@@ -54,6 +65,11 @@ func (history releaseHistory) commit(subject string, files ...string) {
 // ghScript, and returns the decision and the step's output.
 func (history releaseHistory) decide(latestTag, ghScript string) (decision, output string, err error) {
 	history.t.Helper()
+	return history.decideWith(latestTag, ghScript, nil)
+}
+
+func (history releaseHistory) decideWith(latestTag, ghScript string, extra map[string]string) (decision, output string, err error) {
+	history.t.Helper()
 	bin := history.t.TempDir()
 	for name, script := range map[string]string{"gh": ghScript, "sleep": `echo "slept $1"`} {
 		if writeErr := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/bash\n"+script+"\n"), 0o700); writeErr != nil {
@@ -64,10 +80,21 @@ func (history releaseHistory) decide(latestTag, ghScript string) (decision, outp
 	if writeErr := os.WriteFile(outputFile, nil, 0o600); writeErr != nil {
 		history.t.Fatal(writeErr)
 	}
-	raw, err := runBash(history.dir, releaseWorkflowRunBlock(history.t, noPublicationStep), map[string]string{
+	env := map[string]string{
 		"PATH": bin + string(os.PathListSeparator) + os.Getenv("PATH"), "GITHUB_OUTPUT": outputFile,
-		"LATEST_TAG": latestTag, "REPO": "acme/cli", "GH_TOKEN": "test",
-	})
+		"LATEST_TAG": latestTag, "REPO": "acme/cli", "GH_TOKEN": "test", "PUBLIC_RELEASES": "true",
+		"REAL_PATH": os.Getenv("PATH"),
+	}
+	for name, value := range extra {
+		if name == "git" {
+			if writeErr := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/bash\n"+value+"\n"), 0o700); writeErr != nil {
+				history.t.Fatal(writeErr)
+			}
+			continue
+		}
+		env[name] = value
+	}
+	raw, err := runBash(history.dir, releaseWorkflowRunBlock(history.t, noPublicationStep), env)
 	written, readErr := os.ReadFile(outputFile)
 	if readErr != nil {
 		history.t.Fatal(readErr)
@@ -146,9 +173,10 @@ func TestReleaseWithoutAVersionFailsOnATagNobodyReleased(t *testing.T) {
 	for _, tc := range []struct{ name, tag, gh, want string }{
 		{"released", "v1.2.4", released, ""},
 		{"released while the run waits", "v1.2.4", `[ -e "$0.again" ] || { touch "$0.again"; echo 'gh: Not Found (HTTP 404)' >&2; exit 1; }`, ""},
-		{"prefixed tag", "cli/v1.2.4", `[ "$2" = repos/acme/cli/releases/tags/cli%2Fv1.2.4 ] || exit 30; echo ok`, ""},
+		{"prefixed tag", "cli/v1.2.4", `[ "$2" = repos/acme/cli/releases/tags/cli%2Fv1.2.4 ] || { echo "wrong path $2"; exit 30; }; echo ok`, ""},
 		{"never released", "v1.2.4", notFound, "::error title=Tagged but never released::v1.2.4"},
 		{"unknown", "v1.2.4", `echo 'gh: Bad Gateway (HTTP 502)' >&2; exit 1`, "::error title=Release state unknown::"},
+		{"unknown without a message", "v1.2.4", `exit 1`, "::error title=Release state unknown::Cannot read the release of v1.2.4: no answer"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			history := newReleaseHistory(t)
@@ -174,12 +202,52 @@ func TestReleaseWithoutAVersionStaysRedUntilTheLastTagIsReleased(t *testing.T) {
 	history.commit("feat: export", "export.go")
 	history.git("tag", "v1.2.4")
 	history.commit("docs: export", "README.md")
-	decision, output, err := history.decide("v1.2.4", notFound)
+	lookups := filepath.Join(t.TempDir(), "lookups")
+	decision, output, err := history.decide("v1.2.4", `echo >> '`+lookups+`'; `+notFound)
 	if err == nil || decision != "" || !strings.Contains(output, "::error title=Tagged but never released::v1.2.4") {
 		t.Fatalf("decision = %q, %v\n%s", decision, err, output)
 	}
 	if waits := strings.Count(output, "slept 30"); waits != 19 {
 		t.Errorf("waited %d times for a release in progress, want 19", waits)
+	}
+	if asked, err := os.ReadFile(lookups); err != nil || len(asked) != 20 {
+		t.Errorf("looked %d times, want 20: the last wait must be followed by a lookup (%v)", len(asked), err)
+	}
+
+	// Nobody is still publishing a tag from last week.
+	old := newReleaseHistory(t)
+	old.gitAt(time.Now().Add(-7*24*time.Hour), "tag", "-a", "-m", "v1.2.4", "v1.2.4")
+	old.commit("docs: export", "README.md")
+	_, output, err = old.decide("v1.2.4", notFound)
+	if waits := strings.Count(output, "slept 30"); err == nil || waits != 2 {
+		t.Errorf("waited %d times for an old tag, want 2: %v\n%s", waits, err, output)
+	}
+}
+
+// A release may live elsewhere by design; the code check still applies.
+func TestReleaseWithoutAVersionSkipsTheLookupForTagsWithoutPublicReleases(t *testing.T) {
+	history := newReleaseHistory(t)
+	history.git("tag", "v1.2.4")
+	history.commit("docs: export", "README.md")
+	elsewhere := map[string]string{"PUBLIC_RELEASES": "false"}
+	if decision, output, err := history.decideWith("v1.2.4", notFound, elsewhere); err != nil || decision != "" || strings.Contains(output, "slept") {
+		t.Fatalf("decision = %q, %v\n%s", decision, err, output)
+	}
+	history.commit("Add export", "export.go")
+	if _, output, err := history.decideWith("v1.2.4", notFound, elsewhere); err == nil || !strings.Contains(output, "changes export.go") {
+		t.Fatalf("%v\n%s", err, output)
+	}
+}
+
+func TestReleaseWithoutAVersionFailsWhenGitCannotCompare(t *testing.T) {
+	history := newReleaseHistory(t)
+	history.git("tag", "v1.2.4")
+	history.commit("Add export", "export.go")
+	for _, verb := range []string{"diff", "diff-tree", "rev-list"} {
+		brokenGit := map[string]string{"git": `[ "$1" != ` + verb + ` ] || exit 128; PATH="$REAL_PATH" exec git "$@"`}
+		if decision, output, err := history.decideWith("v1.2.4", released, brokenGit); err == nil || decision != "" {
+			t.Errorf("git %s failed: decision = %q, %v\n%s", verb, decision, err, output)
+		}
 	}
 }
 
@@ -189,8 +257,27 @@ func TestReleaseWithoutAVersionPassesWhenARevertRestoresTheReleasedCode(t *testi
 	history.git("tag", "v1.2.4")
 	history.commit("Add more", "export.go", "more.go")
 	history.git("revert", "--no-edit", "HEAD")
+	// Other shipped code changed since then must not blame the reverted commits.
+	history.commit("chore(deps): update", "go.mod")
 	if decision, output, err := history.decide("v1.2.4", released); err != nil || decision != notReleasable {
 		t.Fatalf("decision = %q, %v\n%s", decision, err, output)
+	}
+}
+
+func TestReleaseWithoutAVersionReportsARenameAndARootCommit(t *testing.T) {
+	history := newReleaseHistory(t)
+	history.commit("feat: export", "export.go")
+	history.git("tag", "v1.2.4")
+	history.git("mv", "export.go", "export_test.go")
+	history.git("commit", "-q", "-m", "Move it")
+	if _, output, err := history.decide("v1.2.4", released); err == nil || !strings.Contains(output, `"Move it" changes export.go`) {
+		t.Fatalf("shipped code renamed into a test: %v\n%s", err, output)
+	}
+
+	history.git("switch", "-q", "--orphan", "fresh")
+	history.commit("Start over", "main.go")
+	if _, output, err := history.decide("", released); err == nil || !strings.Contains(output, `"Start over" changes main.go`) {
+		t.Fatalf("a root commit: %v\n%s", err, output)
 	}
 }
 
@@ -231,6 +318,7 @@ func TestReleaseWithoutAVersionIsWiredIntoTheReleaseJob(t *testing.T) {
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           LATEST_TAG: ${{ steps.previous_tag.outputs.latest_tag }}
+          PUBLIC_RELEASES: ${{ inputs.tags_have_public_releases }}
         run: |
           set -euo pipefail
 `,
