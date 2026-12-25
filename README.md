@@ -831,6 +831,21 @@ naming the proposed version, the baseline it was compared against, the
 surfaces it on the run's Annotations panel regardless of which step emitted
 it, so a no-op merge is legible from the run summary without opening logs.
 
+### A run that should have released fails
+
+A decline stays green only when it was a decision. `release.yml` fails a `main`
+run that computed no version when either of these holds:
+
+- A commit since the last tag changes shipped Go code (`*.go` outside tests and
+  `testdata`, `go.mod`, `go.sum`) under a title git-cliff cannot read, such as
+  `Merge 1 worktree candidates into main`. Land a `fix:` or `feat:` commit, or
+  push the next version tag, to release it.
+- The last tag points at the commit being released but has no public release:
+  another job, or an earlier attempt of the run, pushed the tag first.
+
+Otherwise the workflow output `release_decision` is `not_releasable`, so a
+caller can tell a deliberate no-op from a release without reading logs.
+
 ### `default_bump` input
 
 Controls what happens when **no** commit since the last tag implies a bump
