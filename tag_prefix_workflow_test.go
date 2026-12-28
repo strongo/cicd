@@ -673,7 +673,9 @@ func TestGitCliffIgnoresRunnerTagPatternVariables(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got := runGitCliff(t, repo, invocation, map[string]string{variable: "^no-release-matches-this$"}); got != "v1.3.0" {
+				// A bad config regex must fail to parse if the override goes missing,
+				// even when the command-line pattern would still select the right tag.
+				if got := runGitCliff(t, repo, invocation, map[string]string{variable: "["}); got != "v1.3.0" {
 					t.Fatalf("with runner %s set, git-cliff proposed %q, want v1.3.0\nstep env: %q", variable, got, invocation.env)
 				}
 			})
@@ -681,9 +683,8 @@ func TestGitCliffIgnoresRunnerTagPatternVariables(t *testing.T) {
 	}
 }
 
-// strongo/cicd#124: a pushed release tag must be tag_prefix followed by SemVer
-// without leading zeros (a pre-release or build suffix is fine), checked
-// before anything is built, dispatched or published.
+// strongo/cicd#124 and #126: check the whole version before dispatch. Leading
+// zeros are allowed in build metadata and non-numeric pre-release identifiers.
 func TestReleaseWorkflowRequiresASemVerPushedTag(t *testing.T) {
 	t.Parallel()
 	script := releaseWorkflowRunBlock(t, "Require a SemVer release tag")
@@ -696,7 +697,21 @@ func TestReleaseWorkflowRequiresASemVerPushedTag(t *testing.T) {
 		{tag: "v10.20.30", prefix: "v", ok: true},
 		{tag: "v1.2.3-rc.1", prefix: "v", ok: true},
 		{tag: "v1.2.3+build.5", prefix: "v", ok: true},
+		{tag: "v1.2.3-0.10.01a.a-b+build.007", prefix: "v", ok: true},
+		{tag: "v1.2.3+001", prefix: "v", ok: true},
+		{tag: "backend/v1.2.3-rc.0+linux-x64", prefix: "backend/v", ok: true},
+		{tag: "1.2.3--", prefix: "", ok: true},
 		{tag: "backend/v1.2.3", prefix: "backend/v", ok: true},
+		{tag: "v1.2.3-01", prefix: "v"},
+		{tag: "v1.2.3+one+two", prefix: "v"},
+		{tag: "backend/v1.2.3-rc.01+build", prefix: "backend/v"},
+		{tag: "v1.2.3-rc..1", prefix: "v"},
+		{tag: "v1.2.3-rc.+build", prefix: "v"},
+		{tag: "v1.2.3-+build", prefix: "v"},
+		{tag: "v1.2.3+.build", prefix: "v"},
+		{tag: "v1.2.3+build.", prefix: "v"},
+		{tag: "v1.2.3-rc+", prefix: "v"},
+		{tag: "v1.2.3-rc_1", prefix: "v"},
 		{tag: "v01.2.3", prefix: "v"},
 		{tag: "v1.02.3", prefix: "v"},
 		{tag: "v1.2.03", prefix: "v"},

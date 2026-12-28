@@ -171,8 +171,9 @@ on:
         default: 'v'
         description: >-
           Prefix for version tags, e.g. "ingitdb/v" for a subdirectory module.
-          Defaults to "v". Used when the CD bump path (branch/merge trigger)
-          computes and pushes the next tag.
+          Defaults to "v". The CD bump path uses it to compute and push the
+          next tag. Explicitly pushed tags must match this prefix followed
+          by a SemVer version.
       default_bump:
         type: string
         required: false
@@ -478,11 +479,9 @@ jobs:
       rollback_targets: ${{ steps.capture_post.outputs.rollback_targets }}
 
     steps:
-      # A pushed tag is released as-is, so hold it to the same rule as the
-      # bump path (strongo/cicd#124): tag_prefix followed by SemVer whose
-      # numbers have no leading zeros (v01.2.3 is not SemVer). A pre-release
-      # or build suffix is allowed. Checked before anything is built,
-      # dispatched to a native build, or published.
+      # A pushed tag is released as-is. Check the prefix and the full SemVer
+      # version, including pre-release and build suffixes, before dispatching
+      # a native build or publishing anything (strongo/cicd#124, #126).
       - name: Require a SemVer release tag
         if: ${{ github.ref_type == 'tag' }}
         shell: bash
@@ -496,7 +495,13 @@ jobs:
             exit 1
           fi
           version="${TAG#"$PREFIX"}"
-          semver_tag='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)([-+][0-9A-Za-z.+-]+)?$'
+          # SemVer identifiers are ASCII. Numeric pre-release identifiers
+          # cannot have leading zeros, but build identifiers can.
+          export LC_ALL=C
+          number='(0|[1-9][0-9]*)'
+          pre_id="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          build_id='[0-9A-Za-z-]+'
+          semver_tag="^$number[.]$number[.]$number(-$pre_id([.]$pre_id)*)?([+]$build_id([.]$build_id)*)?$"
           if ! [[ "$version" =~ $semver_tag ]]; then
             echo "::error title=Not a SemVer release tag::Pushed tag '${TAG}' is not tag_prefix '${PREFIX}' followed by SemVer such as 1.2.3 (no leading zeros, as in 01.2.3); refusing to build or publish it."
             exit 1
